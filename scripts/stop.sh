@@ -78,7 +78,16 @@ for proc_dir in /proc/[0-9]*; do
     esac
 done
 
-rm -f /tmp/soloist.yield 2>/dev/null || true
+_audio_guard_pid=$(cat /tmp/soloist-audio-owner.lock/pid 2>/dev/null || true)
+case "$_audio_guard_pid" in ''|*[!0-9]*) ;;
+    *)
+        if [ "$_audio_guard_pid" -gt 1 ]; then
+            _audio_guard_cmd=$(tr '\000' ' ' < "/proc/$_audio_guard_pid/cmdline" 2>/dev/null || true)
+            case "$_audio_guard_cmd" in *audio-owner.sh*watch*) kill -TERM "$_audio_guard_pid" 2>/dev/null || true;; esac
+        fi
+        ;;
+esac
+rm -f /tmp/soloist.yield /tmp/soloist.audio-owner /tmp/soloist.audio-owner.tmp 2>/dev/null || true
 # Older standalone start.sh files embed an untracked guard. Migrate known
 # generated blocks after the helper has been installed, including on update.
 if [ -f /data/opt/soloist/scripts/migrate-standalone-guard.sh ]; then

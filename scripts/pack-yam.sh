@@ -49,8 +49,10 @@ fi
 VERSION="$(awk -F: '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' "$REPO_DIR/yam.yaml")"
 [ -n "$VERSION" ] || { echo "ERROR: Could not parse version from yam.yaml" >&2; exit 1; }
 
-# Ensure native cross-compiled components are up to date
-if [ ! -x "$REPO_DIR/bin/soloist-bridge" ] || [ ! -f "$REPO_DIR/lib64/libsoloist_duck.so" ]; then
+# Ensure native cross-compiled components are present and current. Direct calls
+# to this script must rebuild the bridge when voice-action sources changed too.
+if ! make -q -C "$REPO_DIR" bin/soloist-bridge lib64/libsoloist_duck.so \
+    lib64/alsa-lib/libasound_module_rate_speexrate_medium.so >/dev/null 2>&1; then
     make -C "$REPO_DIR" all
 fi
 

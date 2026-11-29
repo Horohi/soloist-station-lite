@@ -23,6 +23,16 @@ CACHE_DIR="$YAM_RUN/soloist_cache"
 
 mkdir -p "$CONF_DIR" "$DATA_ROOT/requests" "$DATA_ROOT/cache" "$CACHE_DIR/cache" "$CACHE_DIR/Storage"
 chmod 700 "$DATA_ROOT/requests" 2>/dev/null || true
+
+# YAM may preserve an existing provider command in $YAM_ROOT/bin on package
+# upgrades. Refresh it explicitly so `soloist setup` always runs this package's
+# CLI, not a previously installed script with the same command name.
+if [ -f "$PKG_SHARE/scripts/soloist-cli" ]; then
+    mkdir -p "$YAM_ROOT/bin"
+    cp -f "$PKG_SHARE/scripts/soloist-cli" "$YAM_ROOT/bin/soloist"
+    chmod 755 "$YAM_ROOT/bin/soloist" 2>/dev/null || true
+fi
+
 if [ ! -L "$DATA_ROOT/cache/Storage" ]; then
     rm -rf "$DATA_ROOT/cache/Storage" 2>/dev/null || true
     ln -sfn "$CACHE_DIR/Storage" "$DATA_ROOT/cache/Storage" 2>/dev/null || true
@@ -56,11 +66,12 @@ if [ "$YAM_ROOT" = "/data/yam" ] && [ -d /etc ]; then
             cp /data/opt/soloist/spotify_api.conf "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
             chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
         fi
-        for item in favorites.uri censorship; do
+        for item in favorites.uri censorship spotify_oauth.conf; do
             if [ -f "/data/opt/soloist/data/$item" ] && [ ! -f "$DATA_ROOT/$item" ]; then
                 cp "/data/opt/soloist/data/$item" "$DATA_ROOT/$item" 2>/dev/null || true
             fi
         done
+        [ ! -f "$DATA_ROOT/spotify_oauth.conf" ] || chmod 600 "$DATA_ROOT/spotify_oauth.conf" 2>/dev/null || true
         if [ -f /data/opt/soloist/data/requests/led_state ] && [ ! -f "$DATA_ROOT/requests/led_state" ]; then
             cp /data/opt/soloist/data/requests/led_state "$DATA_ROOT/requests/led_state" 2>/dev/null || true
         fi

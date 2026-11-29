@@ -58,10 +58,30 @@ stop_daemons() {
         sh "$PKG_SHARE/scripts/stop.sh" >/dev/null 2>&1 || true
 }
 
+stop_audio_owner_guard() {
+    _guard_pid=$(cat /tmp/soloist-audio-owner.lock/pid 2>/dev/null || true)
+    case "$_guard_pid" in ''|*[!0-9]*) return 0;; esac
+    [ "$_guard_pid" -gt 1 ] || return 0
+    _guard_cmd=$(tr '\000' ' ' < "/proc/$_guard_pid/cmdline" 2>/dev/null || true)
+    case "$_guard_cmd" in *audio-owner.sh*watch*) kill -TERM "$_guard_pid" 2>/dev/null || true;; esac
+}
+
+start_audio_owner_guard() {
+    [ -x "$PKG_SHARE/scripts/audio-owner.sh" ] || return 0
+    [ -r /proc/device-tree/compatible ] || return 0
+    _compat=$(tr '\000' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
+    case "$_compat" in *station-mini2*) ;; *) return 0 ;; esac
+    run_detached sh "$PKG_SHARE/scripts/audio-owner.sh" watch \
+        >/tmp/soloist-audio-owner.log 2>&1 &
+}
+
 start_daemons() {
     mkdir -p "$CONF_DIR" "$DATA_ROOT/requests" "$DATA_ROOT/cache" "$CACHE_DIR/cache" "$CACHE_DIR/Storage"
     chmod 700 "$DATA_ROOT/requests" 2>/dev/null || true
+    # One mode-aware guard owns the Mini 2 handoff for the current bridge.
+    stop_audio_owner_guard
     if pid_alive "$DATA_ROOT/soloist.pid" soloist && pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; then
+        start_audio_owner_guard
         echo "[yam-init] Soloist and Bridge are already running."
         return 0
     fi
@@ -91,6 +111,8 @@ start_daemons() {
             "$PKG_SHARE/bin/soloist-bridge" >/tmp/soloist-bridge.log 2>&1 &
         echo $! > "$DATA_ROOT/bridge.pid"
     fi
+
+    start_audio_owner_guard
 
     # Keep tmpfs cache bounded against BusyBox memory pressure
     run_detached sh -c '

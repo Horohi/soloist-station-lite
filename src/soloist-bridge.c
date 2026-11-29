@@ -309,12 +309,18 @@ static int spotify_is_active = 0;
 static int spotify_device_is_active = 0; // 1 = this speaker is active Spotify Connect device
 static int yandex_music_active = 0;      // 1 = user handed playback to Yandex Music / Radio
 static int64_t yandex_music_handoff_ms = 0; // timestamp of explicit handoff to Yandex Music
+static int yandex_music_disabled = 0;    // setup option: keep voice routing in Spotify mode
 #define VOICE_MODE_SPOTIFY 0
 #define VOICE_MODE_YANDEX  1
 #define VOICE_MODE_REMOTE  2
 #define VOICE_MODE_QUERY   3
+#define AUDIO_OWNER_QUASAR  0
+#define AUDIO_OWNER_SPOTIFY 1
 static int voice_mode = VOICE_MODE_SPOTIFY;
 static int repeat_mode = 0; // 0=off, 1=context, 2=track
+static int g_audio_owner_supported = 0;
+static int g_speaker_audio_owner = -1;
+static int g_resume_spotify_after_tts = 0;
 static char current_track_uri[128] = {0};
 static char current_track_name[128] = {0};
 static char current_artist_name[128] = {0};
@@ -327,6 +333,9 @@ static int playback_speed = 0;
 static int64_t stuck_since_ms = 0;
 static int64_t last_auto_next_time = 0;
 static int64_t last_cache_clean_ms = 0;
+
+static void run_soloist_cmd(const char *cmd);
+static void set_speaker_audio_owner(int owner);
 
 #include "text-json.h"
 #include "quasar-ipc.h"
@@ -527,7 +536,15 @@ static void run_controller(const char *action, const char *arg) {
     service_controllers();
 }
 
-static void run_soloist_cmd(const char *cmd) { run_controller(cmd, 0); }
+static void run_soloist_cmd(const char *cmd) {
+    if (voice_mode == VOICE_MODE_SPOTIFY &&
+        (str_equal(cmd, "activate") || str_equal(cmd, "play") || str_equal(cmd, "play-handoff"))) {
+        set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
+    } else if (str_equal(cmd, "pause") || str_equal(cmd, "deactivate")) {
+        set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
+    }
+    run_controller(cmd, 0);
+}
 static void run_soloist_cmd2(const char *cmd, const char *arg) { run_controller(cmd, arg); }
 static void run_toggle(void) { run_controller("toggle", 0); }
 static void run_search_and_play(const char *query) { run_controller("search", query); }
@@ -631,6 +648,9 @@ static void handle_soloist_ws_json(const char *json) {
             playback_status = 1;
             playback_speed = 1;
             spotify_is_active = spotify_device_is_active;
+            if (voice_mode == VOICE_MODE_SPOTIFY && spotify_device_is_active) {
+                set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
+            }
             int64_t ws_now = now_ms();
             int in_handoff_grace = (yandex_music_active && yandex_music_handoff_ms > 0 &&
                                     ws_now >= yandex_music_handoff_ms &&
@@ -646,6 +666,7 @@ static void handle_soloist_ws_json(const char *json) {
             playback_status = 2;
             playback_speed = 0;
             spotify_is_active = 0;
+            if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
             if (led_fx_active_type() == LED_FX_PLAY) led_fx_clear();
         } else if (str_equal(status_str, "buffering")) {
             playback_status = 3;
@@ -654,6 +675,7 @@ static void handle_soloist_ws_json(const char *json) {
             playback_status = 0;
             playback_speed = 0;
             spotify_is_active = 0;
+            if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
             if (led_fx_active_type() == LED_FX_PLAY) led_fx_clear();
             last_cache_clean_ms = now_ms();
             run_controller("clean-cache-full", 0);
@@ -828,11 +850,41 @@ static int is_yandex_music_preference(const char *lower) {
     return 0;
 }
 
-static void apply_voice_mode(int new_mode) {
-    if (new_mode < VOICE_MODE_SPOTIFY || new_mode > VOICE_MODE_REMOTE) return;
+/* The Mini 2 has one hardware PCM. The companion guard only releases Quasar's
+ * media process while Spotify owns playback; Alice gets it while speaking or
+ * while the user deliberately selected Yandex mode. */
+static void set_speaker_audio_owner(int owner) {
+    if (!g_audio_owner_supported) return;
+    if (owner != AUDIO_OWNER_QUASAR && owner != AUDIO_OWNER_SPOTIFY) return;
+    if (owner == g_speaker_audio_owner) return;
+
+    const char *value = owner == AUDIO_OWNER_SPOTIFY ? "spotify\n" : "quasar\n";
+    int fd = sys_open("/tmp/soloist.audio-owner.tmp", 0100 | 01 | 01000 /* O_CREAT|O_WRONLY|O_TRUNC */, 0600);
+    if (fd < 0) return;
+    long written = sys_write(fd, value, owner == AUDIO_OWNER_SPOTIFY ? 8 : 7);
+    sys_close(fd);
+    if (written < 0 || sys_rename("/tmp/soloist.audio-owner.tmp", "/tmp/soloist.audio-owner") < 0) {
+        sys_unlink("/tmp/soloist.audio-owner.tmp");
+        return;
+    }
+    g_speaker_audio_owner = owner;
+    log_msg(owner == AUDIO_OWNER_SPOTIFY ? "[bridge] Speaker audio owner -> Spotify\n"
+                                         : "[bridge] Speaker audio owner -> Quasar\n");
+}
+
+static int apply_voice_mode(int new_mode) {
+    if (new_mode < VOICE_MODE_SPOTIFY || new_mode > VOICE_MODE_REMOTE) return 0;
+    if (new_mode == VOICE_MODE_YANDEX && yandex_music_disabled) {
+        log_msg("[bridge] Yandex mode switch blocked by setup option\n");
+        return 0;
+    }
+    int previous_mode = voice_mode;
+    int resume_after_switch = 0;
     voice_mode = new_mode;
     persist_voice_mode(new_mode);
     if (new_mode == VOICE_MODE_YANDEX) {
+        g_resume_spotify_after_tts = 0;
+        set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
         int was_local = (spotify_device_is_active || spotify_is_active);
         yandex_music_active = 1;
         yandex_music_handoff_ms = now_ms();
@@ -841,6 +893,7 @@ static void apply_voice_mode(int new_mode) {
         log_msg("[bridge] Voice mode -> yandex\n");
         if (was_local) run_soloist_cmd("deactivate");
     } else if (new_mode == VOICE_MODE_REMOTE) {
+        set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
         yandex_music_active = 0;
         yandex_music_handoff_ms = 0;
         spotify_is_active = 0;
@@ -848,8 +901,37 @@ static void apply_voice_mode(int new_mode) {
     } else {
         yandex_music_active = 0;
         yandex_music_handoff_ms = 0;
+        set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
         log_msg("[bridge] Voice mode -> spotify\n");
+        if (previous_mode == VOICE_MODE_YANDEX) {
+            // Resume only after Quasar finishes speaking the mode acknowledgement.
+            resume_after_switch = 1;
+        }
     }
+    return resume_after_switch;
+}
+
+static void resume_spotify_after_tts(void) {
+    if (voice_mode == VOICE_MODE_SPOTIFY && spotify_device_is_active &&
+        (playback_status == 1 || playback_status == 3)) {
+        set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
+    }
+    if (!g_resume_spotify_after_tts) return;
+    g_resume_spotify_after_tts = 0;
+    if (voice_mode == VOICE_MODE_YANDEX) return;
+    spotify_is_active = 1;
+    led_fx_trigger(LED_FX_PLAY);
+    log_msg("[bridge] Resuming Spotify after Alice TTS\n");
+    run_soloist_cmd("play-handoff");
+}
+
+static void resume_spotify_after_yandex(void) {
+    g_resume_spotify_after_tts = 0;
+    spotify_is_active = 1;
+    set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
+    led_fx_trigger(LED_FX_PLAY);
+    log_msg("[bridge] Returning from Yandex mode; waiting for speaker audio handoff\n");
+    run_soloist_cmd("play-handoff");
 }
 
 static void handle_voice_recognition(int quasar_fd, const char *text, unsigned long text_len) {
@@ -886,10 +968,17 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         return;
     }
     if (mode_cmd >= 0) {
-        apply_voice_mode(mode_cmd);
+        if (mode_cmd == VOICE_MODE_YANDEX && yandex_music_disabled) {
+            log_msg("[bridge] Yandex mode is disabled in Soloist setup\n");
+            trigger_alice_suppression(quasar_fd, 2500);
+            send_alice_tts(quasar_fd, "Режим Яндекс отключён в настройках Soloist. Колонка остаётся в режиме Spotify");
+            return;
+        }
+        int resume_after_ack = apply_voice_mode(mode_cmd);
         const char *phrase = (mode_cmd == VOICE_MODE_YANDEX) ? "Режим Яндекс"
                            : (mode_cmd == VOICE_MODE_REMOTE) ? "Режим пульта"
                                                              : "Режим Спотифай";
+        if (resume_after_ack) g_resume_spotify_after_tts = 1;
         send_alice_tts(quasar_fd, phrase);
         return;
     }
@@ -899,10 +988,46 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         return;
     }
 
+    // Scenario invocation belongs to Alice even when it begins with a play-like verb.
+    if (str_contains(lower_buf, "сценар") &&
+        (str_contains(lower_buf, "включи") || str_contains(lower_buf, "запусти") ||
+         str_contains(lower_buf, "выполни") || str_contains(lower_buf, "активируй")) &&
+        !str_contains(lower_buf, "песн") && !str_contains(lower_buf, "трек") &&
+        !str_contains(lower_buf, "альбом")) {
+        log_msg("[bridge] Household scenario request, leaving for Alice\n");
+        return;
+    }
+
+    // In both Spotify modes, handle likes here before Alice can classify the
+    // short command as a Yandex Music request. The library worker checks that
+    // a Spotify track is actually current before saving it.
+    if (is_unlike_current_request(lower_buf)) {
+        log_msg("[bridge] Action: UNLIKE CURRENT TRACK\n");
+        trigger_alice_suppression(quasar_fd, 3000);
+        yandex_music_active = 0;
+        yandex_music_handoff_ms = 0;
+        if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
+        led_fx_trigger(LED_FX_PLAY);
+        run_controller("unlike-current", 0);
+        return;
+    }
+
+    if (is_like_current_request(lower_buf)) {
+        log_msg("[bridge] Action: LIKE CURRENT TRACK\n");
+        trigger_alice_suppression(quasar_fd, 3000);
+        yandex_music_active = 0;
+        yandex_music_handoff_ms = 0;
+        if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
+        led_fx_trigger(LED_FX_PLAY);
+        run_controller("like-current", 0);
+        return;
+    }
+
     if ((voice_mode == VOICE_MODE_REMOTE || !spotify_device_is_active) &&
         is_claim_speaker_command(lower_buf)) {
         log_msg("[bridge] Action: CLAIM SPEAKER (activate)\n");
         trigger_alice_suppression(quasar_fd, 3000);
+        if (voice_mode == VOICE_MODE_REMOTE) apply_voice_mode(VOICE_MODE_SPOTIFY);
         yandex_music_active = 0;
         yandex_music_handoff_ms = 0;
         spotify_is_active = 1;
@@ -915,14 +1040,9 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
     if (is_named_playlist_request(lower_buf)) {
         if (str_contains(lower_buf, "в яндекс") || str_contains(lower_buf, "на яндекс") ||
             str_contains(lower_buf, "из яндекс") || str_contains(lower_buf, "в я.музык")) {
-            int was_local = (spotify_device_is_active || spotify_is_active);
-            yandex_music_active = 1;
-            yandex_music_handoff_ms = now_ms();
-            spotify_is_active = 0;
-            led_fx_clear();
-            if (was_local) {
-                run_soloist_cmd("deactivate");
-            }
+            log_msg("[bridge] Yandex Music playlist request blocked outside Yandex mode\n");
+            trigger_alice_suppression(quasar_fd, 3000);
+            send_alice_tts(quasar_fd, "Яндекс Музыка доступна в режиме Яндекс");
             return;
         }
         log_msg("[bridge] Action: PLAYLIST SEARCH\n");
@@ -942,16 +1062,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
     }
 
     if (is_yandex_music_preference(lower_buf)) {
-        int was_local = (spotify_device_is_active || spotify_is_active);
-        log_msg("[bridge] Yandex Music/Radio preference requested, leaving to native Alice\n");
-        yandex_music_active = 1;
-        yandex_music_handoff_ms = now_ms();
-        spotify_is_active = 0;
-        led_fx_clear();
-        if (was_local) {
-            run_soloist_cmd("deactivate");
-        }
-        return;
+        log_msg("[bridge] Native Yandex Music handoff disabled outside Yandex mode; routing through Spotify\n");
     }
 
     // Check "что играет" / track info query (only when not an explicit search like "включи песню ...")
@@ -1300,6 +1411,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         else run_search_and_play(lower_buf);
         return;
     }
+
 }
 
 /* =========================================================================
@@ -1331,19 +1443,54 @@ static void check_tts_request(int quasar_fd) {
     if (!code[0]) return;
 
     const char *phrase = 0;
+    int64_t tnow = now_ms();
+    static unsigned long phrase_sequence;
     if (str_equal(code, "cfg")) phrase = "Нет настроек Спотифай";
     else if (str_equal(code, "net")) phrase = "Нет связи со Спотифай";
+    else if (str_equal(code, "playerr")) phrase = "Не удалось запустить Spotify на колонке";
     else if (str_equal(code, "limit")) phrase = "Спотифай просит подождать";
     else if (str_equal(code, "auth")) phrase = "Нужно заново войти в Спотифай";
     else if (str_equal(code, "nodev")) phrase = "Нет активного устройства Спотифай";
+    else if (str_equal(code, "liked")) phrase = "Трек добавлен в любимые";
+    else if (str_equal(code, "already_liked")) {
+        static const char *const phrases[] = {
+            "Этот трек уже в Ваших Любимых треках",
+            "Эта песня уже есть в Ваших любимых",
+            "Этот трек уже добавлен в Избранное"
+        };
+        phrase = phrases[((unsigned long)tnow + (++phrase_sequence * 37UL)) % 3UL];
+    }
+    else if (str_equal(code, "unliked")) {
+        static const char *const phrases[] = {
+            "Убрала трек из Любимых",
+            "Лайк снят",
+            "Трек удалён из Вашего избранного"
+        };
+        phrase = phrases[((unsigned long)tnow + (++phrase_sequence * 37UL)) % 3UL];
+    }
+    else if (str_equal(code, "not_liked")) {
+        static const char *const phrases[] = {
+            "Этот трек и так не в Ваших Любимых",
+            "Этого трека нет в Вашем избранном",
+            "Этот трек не добавлен в Любимые"
+        };
+        phrase = phrases[((unsigned long)tnow + (++phrase_sequence * 37UL)) % 3UL];
+    }
+    else if (str_equal(code, "notrack")) phrase = "Сейчас не играет трек Спотифай";
+    else if (str_equal(code, "oauth")) phrase = "Подключите библиотеку Спотифай командой soloist auth";
+    else if (str_equal(code, "noliked")) phrase = "В библиотеке Спотифай нет любимых треков";
+    else if (str_equal(code, "queue")) phrase = "Не удалось поставить все любимые треки в очередь";
     if (!phrase) return;
 
-    int64_t tnow = now_ms();
-    if (g_last_error_tts_ms != 0 && tnow >= g_last_error_tts_ms && (tnow - g_last_error_tts_ms) < 15000) {
-        log_msg("[bridge] Error TTS skipped due to 15s cooldown\n");
-        return;
+    int is_library_result = str_equal(code, "liked") || str_equal(code, "already_liked") ||
+                            str_equal(code, "unliked") || str_equal(code, "not_liked");
+    if (!is_library_result) {
+        if (g_last_error_tts_ms != 0 && tnow >= g_last_error_tts_ms && (tnow - g_last_error_tts_ms) < 15000) {
+            log_msg("[bridge] Error TTS skipped due to 15s cooldown\n");
+            return;
+        }
+        g_last_error_tts_ms = tnow;
     }
-    g_last_error_tts_ms = tnow;
     send_alice_tts(quasar_fd, phrase);
 }
 
@@ -1399,6 +1546,21 @@ static void parse_voice_mode_conf_buf(const char *buf) {
         if (mem_equal(buf + i, "VOICE_MODE=", 11)) {
             int parsed = parse_voice_mode_value(buf + i + 11);
             if (parsed >= 0) voice_mode = parsed;
+        } else if (mem_equal(buf + i, "DISABLE_YANDEX_MUSIC=", 21)) {
+            char value[16];
+            unsigned long n = 0;
+            const char *p = buf + i + 21;
+            while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'') p++;
+            while (*p && n + 1 < sizeof(value)) {
+                char c = *p++;
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                    c == '"' || c == '\'' || c == '#') break;
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                value[n++] = c;
+            }
+            value[n] = 0;
+            yandex_music_disabled = str_equal(value, "on") || str_equal(value, "yes") ||
+                                    str_equal(value, "true") || str_equal(value, "1");
         }
         while (buf[i] && buf[i] != '\n') i++;
     }
@@ -1425,6 +1587,7 @@ static void read_voice_mode_config(void) {
     sys_mkdir(req_dir, 0700);
 
     voice_mode = VOICE_MODE_SPOTIFY;
+    yandex_music_disabled = 0;
 
     const char *conf_path = get_conf_path();
     int fd = sys_open(conf_path, 0, 0);
@@ -1450,13 +1613,19 @@ static void read_voice_mode_config(void) {
         }
     }
 
+    if (yandex_music_disabled && voice_mode == VOICE_MODE_YANDEX) {
+        voice_mode = VOICE_MODE_SPOTIFY;
+        persist_voice_mode(VOICE_MODE_SPOTIFY);
+        log_msg("[bridge] Yandex mode disabled by setup; keeping Spotify voice mode\n");
+    }
+
     if (voice_mode == VOICE_MODE_YANDEX) {
         yandex_music_active = 1;
         yandex_music_handoff_ms = 0;
     }
 }
 
-static void check_mode_request(void) {
+static void check_mode_request(int quasar_fd) {
     char req_path[360];
     join_path(req_path, sizeof(req_path), get_requests_dir(), "mode");
     int fd = sys_open(req_path, 0 /* O_RDONLY */, 0);
@@ -1471,7 +1640,9 @@ static void check_mode_request(void) {
 
     int parsed = parse_voice_mode_value(buf);
     if (parsed >= 0) {
-        apply_voice_mode(parsed);
+        int resume_after_switch = apply_voice_mode(parsed);
+        if (parsed == VOICE_MODE_SPOTIFY) send_cancel_alice(quasar_fd);
+        if (resume_after_switch) resume_spotify_after_yandex();
     }
 }
 
@@ -1498,7 +1669,7 @@ static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now) {
             if (quasar_io_buf_pos < 4 + fl) break;
             int media_state = 0;
             if (parse_quasar_io_media_state(quasar_io_buf + 4, fl, &media_state) &&
-                media_state == 2 && !yandex_music_active) {
+                voice_mode == VOICE_MODE_YANDEX && media_state == 2 && !yandex_music_active) {
                 int was_local = (spotify_device_is_active || spotify_is_active);
                 log_msg("[bridge] Native Quasar media playback detected, yielding Spotify\n");
                 yandex_music_active = 1;
@@ -1613,7 +1784,20 @@ static void push_yam_env(const char *key, const char *val) {
     dst[pos] = 0;
 }
 
+static int runtime_is_station_mini2(void) {
+    char compatible[512];
+    int fd = sys_open("/proc/device-tree/compatible", 0, 0);
+    if (fd < 0) return 0;
+    long n = sys_read(fd, compatible, sizeof(compatible) - 1);
+    sys_close(fd);
+    if (n <= 0) return 0;
+    for (long i = 0; i < n; i++) if (compatible[i] == 0) compatible[i] = ' ';
+    compatible[n] = 0;
+    return str_contains(compatible, "station-mini2");
+}
+
 static void init_runtime_paths(void) {
+    g_audio_owner_supported = runtime_is_station_mini2();
     char ebuf[8192];
     long elen = 0;
     int efd = sys_open("/proc/self/environ", 0, 0);
@@ -1743,6 +1927,7 @@ void _start(void) {
             g_tts_speaking_seen = 0;
             set_alsa_yield(0, now);
             set_ducking(0, now);
+            resume_spotify_after_tts();
         }
         if (g_alsa_yield_since_ms > 0 && now - g_alsa_yield_since_ms >= 30000) {
             set_alsa_yield(0, now);
@@ -1918,6 +2103,7 @@ void _start(void) {
                             uint64_t alice_state = 0;
                             if (find_field(state_payload, state_len, 1, 0, 0, 0, &alice_state)) {
                                 int64_t st_now = now_ms();
+                                uint64_t previous_alice_state = g_alice_state;
                                 if (is_alice_visual_state(alice_state)) {
                                     g_alice_state = alice_state;
                                     if (g_led_alice_yield_until_ms < st_now + 450) {
@@ -1937,6 +2123,7 @@ void _start(void) {
                                     cancel_alice_until_ms = 0;
                                     g_tts_hold_until_ms = 0;
                                     g_tts_speaking_seen = 0;
+                                    if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
                                     set_alsa_yield(0, st_now);
                                     set_ducking(1, st_now);
                                 } else if (alice_state == 2 || alice_state == 3) {
@@ -1948,11 +2135,13 @@ void _start(void) {
                                     } else {
                                         // Quasar AliceState enum: 2=SPEAKING, 3=BUSY/THINKING
                                         if (alice_state == 2 && g_tts_hold_until_ms > 0) g_tts_speaking_seen = 1;
+                                        if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
                                         set_ducking(1, st_now);
                                         set_alsa_yield(1, st_now);
                                     }
                                 } else if (alice_state == 5) {
                                     if (st_now >= cancel_alice_until_ms) {
+                                        if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_QUASAR);
                                         set_ducking(1, st_now);
                                         set_alsa_yield(1, st_now);
                                     }
@@ -1962,7 +2151,16 @@ void _start(void) {
                                         g_tts_speaking_seen = 0;
                                         set_alsa_yield(0, st_now);
                                         set_ducking(0, st_now);
+                                        resume_spotify_after_tts();
                                     }
+                                }
+                                if (alice_state != previous_alice_state) {
+                                    if (alice_state == 0) log_msg("[bridge] Quasar Alice audio state -> 0 (idle)\n");
+                                    else if (alice_state == 1) log_msg("[bridge] Quasar Alice audio state -> 1 (wake/listening)\n");
+                                    else if (alice_state == 2) log_msg("[bridge] Quasar Alice audio state -> 2 (speaking)\n");
+                                    else if (alice_state == 3) log_msg("[bridge] Quasar Alice audio state -> 3 (thinking)\n");
+                                    else if (alice_state == 5) log_msg("[bridge] Quasar Alice audio state -> 5\n");
+                                    else if (alice_state == 6) log_msg("[bridge] Quasar Alice audio state -> 6 (finished)\n");
                                 }
                             }
                         }
@@ -2417,7 +2615,7 @@ void _start(void) {
         }
 
         // 6. Mode switching + Error TTS + LED Visualizer / Equalizer update & request processing
-        check_mode_request();
+        check_mode_request(quasar_fd);
         check_tts_request(quasar_fd);
         check_led_request();
         led_visualizer_tick(now_ms());

@@ -117,6 +117,25 @@ squeeze() {
 CLEAN=$(printf '%s\n' "$QUERY" | tr '[:upper:]' '[:lower:]' | squeeze | \
     sed -E -e 's/^((алиса,?|давай|пожалуйста)[[:space:]]+)+//' -e 's/[[:space:]]+пожалуйста$//')
 
+# Compatibility path for an installed bridge binary built before like-current
+# became a first-class controller action. The new bridge dispatches this action
+# directly; older binaries send "поставь лайк" through the search worker.
+case "$CLEAN" in
+    'поставь лайк'*|'поставить лайк'*|'лайкни'*|'поставь сердечко'*|\
+    'добавь в любимые'*|'добавь в любимое'*|'добавь в избранное'*|'добавь в понравившиеся'*|\
+    'добавь трек в любимые'*|'добавь песню в любимые'*|\
+    'добавь текущий трек в любим'*|'добавь текущую песню в любим'*|\
+    'добавь этот трек в любим'*|'добавь эту песню в любим'*|\
+    'добавь этот трек в избранное'*|'добавь эту песню в избранное'*|\
+    'добавь этот трек в понравившиеся'*|'добавь эту песню в понравившиеся'*|\
+    'сохрани этот трек'*|'сохрани эту песню'*|'сохрани текущий трек'*|'сохрани текущую песню'*|\
+    'мне нравится этот трек'*|'мне нравится эта песня'*|'сердечко этому треку'*|'сердечко этой песне'*)
+        exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="$YAM_CONF_DIR" \
+            SOLOIST_DATA_ROOT="$YAM_DATA_ROOT" \
+            sh "$BASE_DIR/scripts/spotify-library.sh" like-current "$GENERATION"
+        ;;
+esac
+
 # Strip leading action verb
 TERM=$(printf '%s\n' "$CLEAN" | sed -E 's/^(включи|поставь|сыграй|запусти|найди|слушать|вруби)[[:space:]]+//' | squeeze)
 
@@ -135,6 +154,15 @@ RADIO=0
 if [ "$QUEUE" = 0 ]; then
 case "$TERM" in
     'любимые треки'|'мои любимые треки'|'понравившиеся треки'|'мне нравится'|'избранное'|'мое избранное'|'моё избранное'|'избранные треки')
+        if [ -f "$API_CONF" ]; then
+            . "$API_CONF" 2>/dev/null || true
+        fi
+        case "${SPOTIFY_OAUTH_ENABLED:-off}" in
+            1|on|yes|true)
+                exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="$YAM_CONF_DIR" \
+                    SOLOIST_DATA_ROOT="$YAM_DATA_ROOT" \
+                    sh "$BASE_DIR/scripts/spotify-library.sh" play-liked "$GENERATION" "$REMOTE";;
+        esac
         FAVORITES="$YAM_DATA_ROOT/favorites.uri"
         [ -f "$FAVORITES" ] || FAVORITES="$BASE_DIR/data/favorites.uri"
         [ -f "$FAVORITES" ] || personal_error 'Liked Songs not configured (favorites.uri)'
@@ -273,15 +301,6 @@ fi
 
 CURL_OPTS="-sS --connect-timeout 5 --max-time 15"
 _network_helper="$BASE_DIR/scripts/spotify-network.sh"
-if [ -n "${SOLOIST_NET_CONF:-}" ]; then
-    NET_CONF="$SOLOIST_NET_CONF"
-elif [ -f "$YAM_CONF_DIR/spotify-network.conf" ]; then
-    NET_CONF="$YAM_CONF_DIR/spotify-network.conf"
-else
-    NET_CONF="$BASE_DIR/spotify-network.conf"
-fi
-NET_STATE="${SOLOIST_NET_STATE:-$YAM_DATA_ROOT}"
-NET_LOG="${SOLOIST_NET_LOG:-/tmp/soloist-network.log}"
 _proxy_ip=""
 if [ -f "$_network_helper" ]; then
     _proxy_ip=$(SOLOIST_NET_BASE="$BASE_DIR" sh "$_network_helper" current 2>/dev/null || true)
@@ -292,31 +311,6 @@ case "$_proxy_ip" in
     ''|*[!0-9.]*) ;;
     *) CURL_OPTS="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip $CURL_OPTS" ;;
 esac
-
-trigger_network_check() {
-    [ -f "$_network_helper" ] || return 0
-    [ -f "$NET_CONF" ] || return 0
-    grep -qE '^SOLOIST_NETWORK_MODE="?auto"?$' "$NET_CONF" 2>/dev/null || return 0
-    _nc_now=$(date +%s 2>/dev/null || echo 0)
-    _nc_last=$(cat "$STATE_DIR/net_check_at" 2>/dev/null || echo 0)
-    case "$_nc_now" in ''|*[!0-9]*) _nc_now=0;; esac
-    case "$_nc_last" in ''|*[!0-9]*) _nc_last=0;; esac
-    _nc_cd="${SOLOIST_NET_TRIGGER_COOLDOWN:-30}"
-    case "$_nc_cd" in ''|*[!0-9]*) _nc_cd=30;; esac
-    if [ "$_nc_now" -gt 0 ] && [ "$_nc_last" -gt 0 ] && [ "$_nc_now" -ge "$_nc_last" ] && [ $((_nc_now - _nc_last)) -lt "$_nc_cd" ]; then
-        return 0
-    fi
-    [ "$_nc_now" -le 0 ] || printf '%s\n' "$_nc_now" > "$STATE_DIR/net_check_at" 2>/dev/null || true
-    (
-        trap - EXIT HUP INT TERM
-        exec 8>&- 9>&-
-        umask 022
-        SOLOIST_NET_BASE="$BASE_DIR" \
-        SOLOIST_NET_STATE="$NET_STATE" \
-        SOLOIST_NET_CONF="$NET_CONF" \
-        exec sh "$_network_helper" check >> "$NET_LOG" 2>&1
-    ) </dev/null >/dev/null 2>&1 &
-}
 
 # A separate API lock serializes token refresh and cooldown without blocking pause.
 exec 9>"$STATE_DIR/api.lock"
@@ -336,7 +330,6 @@ api_request() {
     HTTP_STATUS=$("$CURL_BIN" $CURL_OPTS -D "$STATE_DIR/headers.$$" -o "$STATE_DIR/body.$$" -w '%{http_code}' "$@") || {
         echo "[search] HTTP transport failed; playback unchanged" >> "$LOG"
         signal_error_tts net
-        trigger_network_check
         return 1
     }
     if [ "$HTTP_STATUS" = 429 ]; then
@@ -360,7 +353,6 @@ api_request() {
         403|5??)
             echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"
             signal_error_tts net
-            trigger_network_check
             return 1;;
         *)
             echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"

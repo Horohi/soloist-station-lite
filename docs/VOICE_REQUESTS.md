@@ -4,40 +4,84 @@
 
 Personal commands are recognized before catalog search:
 
-| Say after “Алиса, включи…” | Result |
+| Say to Alice | Result |
 | --- | --- |
-| “мои любимые треки”, “любимые треки”, “понравившиеся треки”, “мне нравится” | Play the configured Liked Songs collection. |
-| “избранное”, “мое избранное”, “моё избранное”, “избранные треки” | The same saved collection. |
+| “мои любимые треки”, “любимые треки”, “понравившиеся треки”, “мне нравится” | Playlist mode plays the configured playlist; OAuth mode starts the first saved track and queues the rest. |
+| “избранное”, “мое избранное”, “моё избранное”, “избранные треки” | Same behavior as “любимые треки”. |
 | “волну”, “радио”, “волну по этому треку”, “радио по текущему треку” | Start track radio using the current Soloist item. “Этому” and “текущему” work with both “волну” and “радио”. |
 | “волну по треку Кино Группа крови”, “радио по песне Кино Группа крови” | Search for a track, then start radio seeded by that track. |
 
-These commands do not add a song to the library. An explicit song request such
-as “включи песню любимые треки” remains a normal title search.
+## Voice mode routing
 
-### Configure Liked Songs once
+In Spotify and remote modes, Soloist handles music commands. It does not hand
+Yandex Music or radio requests to native Alice; a request that explicitly names
+a Yandex playlist gets a prompt to switch to Yandex mode. In Yandex mode, voice
+commands pass through to Alice as usual. In Spotify and remote modes, Soloist
+searches for music only after an explicit playback request such as “включи” or
+“сыграй”; bare names and household scenarios remain with Alice.
+Returning from Yandex mode to Spotify reactivates the local Connect player and
+resumes its last track. On Station Mini 2, Alice TTS is sent immediately while
+Spotify continues at a ducked level. Other devices briefly pause Spotify while
+Alice speaks and resume when her TTS finishes. “Играй здесь”
+from remote mode claims the speaker and switches the saved voice mode to Spotify.
+On Yandex Station Mini 2, the audio guard hands the speaker PCM to Spotify during
+local playback and lets Quasar reclaim it while Alice is speaking or Yandex mode
+is active.
 
-Spotify does not provide a shareable link for **Liked Songs** that can start
-playback from scratch. To use commands like «Алиса, включи любимые треки» or
-«избранное» from any state, **create a separate regular Spotify playlist** with
-your favorite tracks and save its link (`https://open.spotify.com/playlist/...`)
-or URI (`spotify:playlist:<22-char-id>`) in `soloist setup` (or write the URI to
-`/data/opt/soloist/data/favorites.uri` / `/data/yam/var/horohi.soloist/favorites.uri`
-and protect it with `chmod 600`).
+The “включи ...” commands above do not add the current song to the library. In
+OAuth mode, “любимые треки” starts the first saved track. An explicit song
+request such as “включи песню любимые треки” remains a normal title search.
 
-Spotify only exposes Liked Songs internally as `spotify:user:<account>:collection`
-(inspectable via `LD_LIBRARY_PATH=/data/opt/soloist/lib64 /data/opt/soloist/bin/soloist ctl -w 127.0.0.1:9090 now --json`
-while Liked Songs is already playing — check `context.decorations.identity.name`
-and `context.uri`, not `item.uri`). However, that collection URI can only resume
-an already-loaded Liked Songs queue on the speaker; it cannot cold-start Liked
-Songs from another playback context. For reliable playback by voice, use a
-separate regular playlist instead. Capture a fresh URI if switching accounts.
+## Optional account authorization
+
+At step 4 of `soloist setup`, choose one of these modes:
+
+1. **Playlist, no OAuth:** enter a normal playlist URI to play that collection.
+2. **Spotify account authorization:** allow Alice to start the first saved track,
+   queue the rest from your library, and save the currently playing track with
+   “лайк”, “поставь лайк”, “поставь лайк на этот трек”, “лайкни трек”,
+   “добавь этот трек в любимые”, “мне нравится эта песня” or “сохрани текущий
+   трек”. If the track is already saved, Alice says it is already in your
+   favorites rather than saving it again. No playlist is created.
+   To remove the current track, say “мне больше не нравится этот трек”,
+   “убери лайк”, “сними лайк” or “убери из избранного”. Soloist checks the
+   library first, removes the track if present, and confirms when it was
+   already absent. The confirmation messages use a random phrase variant.
+
+The catalog-search Client Credentials token identifies the application only.
+It cannot read or change a user's private library. The optional OAuth flow asks
+the account owner for `user-library-modify` to save a track,
+`user-library-read` to read and queue saved tracks, and
+`user-read-currently-playing` to identify the active track when playback is
+controlled remotely. Before Alice reports a successful like, Soloist checks
+that Spotify now lists that track in the same account's library. It uses the
+Redirect URI `http://127.0.0.1:8888/callback`; add that exact value to the Spotify app's
+allowlist. Complete `soloist auth` once: open the printed URL, approve
+it, and paste the redirected URL back into the setup terminal. The refresh token
+is stored under the protected data directory. Spotify refresh tokens expire
+after six months, so the user may need to repeat authorization. Once connected,
+starting favorites is a voice command and needs no terminal interaction.
+If the current authorization predates the current-track permission, run
+`soloist auth` again to grant it. `soloist status` reports whether
+library authorization is saved and the approximate time remaining before
+Spotify requires authorization again. The
+Connect login shown elsewhere in status is independent of this OAuth consent.
+
+When OAuth mode receives “включи любимые треки”, it reads Spotify's saved
+tracks in pages, starts the first one through Soloist, then queues the rest in
+the same order. This does not print a list or create a playlist. Playlist mode
+continues to start the configured playlist.
+
+The track at offset 0 starts first; subsequent saved tracks are added to the
+Soloist playback queue in the order Spotify returns them. This plays the saved
+collection without creating a separate playlist.
 
 Missing, empty, oversized or invalid configuration fails without a catalog
 lookup or changing playback. This avoids playing an unrelated song titled
-“любимые треки”. Liked Songs and current-track radio require no Web API
-credentials or OAuth setup beyond the player's existing login. Named-track
-radio uses the normal search credentials and respects its request timeouts,
-token cache, rate-limit cooldown and censorship when selecting the seed.
+“любимые треки”. Playlist mode and current-track radio require no user OAuth.
+OAuth mode uses the library-read scope to read saved tracks for the queue.
+Named-track radio uses the normal search credentials and respects its request
+timeouts, token cache, rate-limit cooldown and censorship when selecting the seed.
 
 Current radio reads `item.uri` from the local `now --json` response rather than
 using a retained bridge observation or the playlist context. A missing item,

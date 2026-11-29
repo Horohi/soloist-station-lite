@@ -25,8 +25,8 @@ else
 fi
 
 case "$1" in
-    search|search-remote|enqueue) request_begin || exit 1;;
-    play|play-remote|pause|next|prev|toggle|toggle-remote|activate|deactivate) request_begin hold || exit 1;;
+    search|search-remote|enqueue|like-current|unlike-current) request_begin || exit 1;;
+    play|play-handoff|play-remote|pause|next|prev|toggle|toggle-remote|activate|deactivate) request_begin hold || exit 1;;
     seek)
         case "${2:-}" in ''|*[!0-9]*) exit 2;; esac
         request_begin hold || exit 1;;
@@ -97,6 +97,18 @@ if [ "$1" = search ] || [ "$1" = search-remote ] || [ "$1" = enqueue ]; then
         exec sh "$_sap" "$2" "$GENERATION"
     fi
 else
+    if [ "$1" = like-current ] || [ "$1" = unlike-current ]; then
+        exec 8>&-
+        exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="${YAM_CONF_DIR:-$BASE_DIR}" \
+            SOLOIST_DATA_ROOT="${YAM_DATA_ROOT:-$BASE_DIR/data}" \
+            sh "$BASE_DIR/scripts/spotify-library.sh" "$1" "$GENERATION"
+    fi
+    if [ "$1" = activate ]; then
+        # Claiming the local speaker from remote mode also switches the voice
+        # dispatcher, so status and subsequent commands match the active target.
+        printf 'spotify\n' > "$STATE_DIR/mode_state"
+        printf 'spotify\n' > "$STATE_DIR/mode"
+    fi
     # Keep the admission lock until dispatch so rapid local actions stay ordered.
     request_dispatch "$@"
 fi

@@ -57,13 +57,19 @@ fi
 CLIENT_ID=""
 CLIENT_SECRET=""
 SAVED_MARKET=""
+SAVED_OAUTH_ENABLED="off"
 
 if [ -f "/data/opt/soloist/spotify_api.conf" ]; then
-    SAVED_CID=$(grep -o 'SPOTIFY_CLIENT_ID="[^"]*"' /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d'"' -f2 || true)
+    SAVED_CID=$(tr -d "\"'" < /data/opt/soloist/spotify_api.conf |
+        sed -n 's/^SPOTIFY_CLIENT_ID=//p' | head -n 1)
     SAVED_MARKET=$(tr -d "\"'" < /data/opt/soloist/spotify_api.conf |
         sed -n 's/^SPOTIFY_MARKET=\([A-Za-z][A-Za-z]\)$/\1/p' | head -n 1)
-    SAVED_SEC=$(grep -o 'SPOTIFY_CLIENT_SECRET="[^"]*"' /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d'"' -f2 || true)
+    SAVED_SEC=$(tr -d "\"'" < /data/opt/soloist/spotify_api.conf |
+        sed -n 's/^SPOTIFY_CLIENT_SECRET=//p' | head -n 1)
+    SAVED_OAUTH_ENABLED=$(tr -d "\"'" < /data/opt/soloist/spotify_api.conf |
+        sed -n 's/^SPOTIFY_OAUTH_ENABLED=//p' | head -n 1)
 fi
+case "$SAVED_OAUTH_ENABLED" in 1|on|yes|true) SAVED_OAUTH_ENABLED=on;; *) SAVED_OAUTH_ENABLED=off;; esac
 
 if [ -n "$SAVED_CID" ] && [ -n "$SAVED_SEC" ]; then
     CLIENT_ID="$SAVED_CID"
@@ -79,7 +85,7 @@ else
     echo ""
     echo "Как получить за 1 минуту:"
     echo "  1. Откройте: https://developer.spotify.com/dashboard"
-    echo "  2. Нажмите 'Create app' (любое имя, Redirect URI: http://localhost:8888/callback)"
+    echo "  2. Нажмите 'Create app' (любое имя, Redirect URI: http://127.0.0.1:8888/callback)"
     echo "  3. Зайдите в Settings и скопируйте Client ID и Client Secret."
     echo ""
     printf "Введите Spotify Client ID (или Enter для пропуска): "
@@ -165,6 +171,8 @@ mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib64" "$INSTALL_DIR/scripts" "$INSTAL
 
 # 8. Copy files
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PACKAGE_VERSION=$(sed -n '1{s/^v//p;}' "$SCRIPT_DIR/version" 2>/dev/null || true)
+case "$PACKAGE_VERSION" in ''|*[!0-9.]*) PACKAGE_VERSION="1.7.4";; esac
 echo "Копирование бинарников и библиотек..."
 cp -f "$SCRIPT_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist"
 if [ -f "$SCRIPT_DIR/bin/soloist-bridge" ]; then
@@ -191,7 +199,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-network.sh spotify-search.awk spotify-library.sh; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -207,13 +215,14 @@ if [ -f "$SCRIPT_DIR/scripts/soloist-cli" ]; then
     ln -sf "$INSTALL_DIR/bin/soloist-cli" /data/opt/bin/soloistctl 2>/dev/null || true
 fi
 
-printf "v1.5.0\n" > "$INSTALL_DIR/version"
+printf "v%s\n" "$PACKAGE_VERSION" > "$INSTALL_DIR/version"
 
 # Spotify Search API Credentials
 if [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; then
     cat << EOF_CONF > "$INSTALL_DIR/spotify_api.conf"
 SPOTIFY_CLIENT_ID="$CLIENT_ID"
 SPOTIFY_CLIENT_SECRET="$CLIENT_SECRET"
+SPOTIFY_OAUTH_ENABLED="${SAVED_OAUTH_ENABLED:-off}"
 EOF_CONF
     if [ -n "$SAVED_MARKET" ]; then
         printf 'SPOTIFY_MARKET="%s"\n' "$SAVED_MARKET" >> "$INSTALL_DIR/spotify_api.conf"
@@ -434,6 +443,8 @@ echo "Автозагрузка:"
 echo "  • Служба запускается автоматически при включении колонки через /etc/init.d/S99spotify-connect"
 echo ""
 echo "Управление службой через CLI:"
+echo "  soloist setup        - выбрать плейлист без OAuth или подключить личную библиотеку Spotify"
+echo "  soloist auth - подтвердить доступ к библиотеке (для варианта 2)"
 echo "  soloist status       - статус плеера, памяти, моста и трека"
 echo "  soloist update       - обновление до последней версии с GitHub в 1 команду"
 echo "  soloist clean        - очистка временного мусора, кэша и старых логов"

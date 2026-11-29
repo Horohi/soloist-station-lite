@@ -83,11 +83,12 @@ cmd_help() {
     printf "${BOLD}${GREEN}Spotify Soloist CLI для Яндекс Станции${NC}\n"
     printf "Использование: ${CYAN}soloist <команда>${NC}\n\n"
     printf "${BOLD}Команды управления:${NC}\n"
-    printf "  ${CYAN}setup${NC}        Интерактивный мастер настройки ключей API, имени колонки и SNI-прокси\n"
+    printf "  ${CYAN}setup${NC}        Настройка Spotify, режима голоса, любимых треков и сети\n"
     printf "  ${CYAN}status${NC}       Статус плеера, моста, памяти, подсветки и текущего трека\n"
     printf "  ${CYAN}network${NC} [status|auto|off|check]  Управление SNI-прокси Spotify\n"
     printf "  ${CYAN}doctor${NC} [--offline]  Диагностика для отчёта об ошибке\n"
     printf "  ${CYAN}mode${NC} [spotify|yandex|remote|status]  Режим голосового управления и пульта\n"
+    printf "  ${CYAN}auth${NC}  Подключить библиотеку Spotify для лайков и запуска любимых треков\n"
     printf "  ${CYAN}led${NC} [on|off|white|rainbow|cyan|green|fx on|fx off|status]  Управление подсветкой и анимациями\n"
     printf "  ${CYAN}restart${NC}      Перезапустить службу Spotify и мост управления\n"
     printf "  ${CYAN}start${NC}        Запустить службу\n"
@@ -161,6 +162,7 @@ run_soloist_ctl() {
 
 cmd_status() {
     printf "${BOLD}=== Spotify Soloist Status ===${NC}\n"
+    printf "  Версия пакета: %s\n" "$(get_current_version)"
 
     # Soloist daemon
     SOLO_PID=$(find_live_pid soloist || true)
@@ -200,6 +202,9 @@ cmd_status() {
         remote) printf "  Режим голоса:   ${CYAN}Пульт (управление активным устройством)${NC}\n" ;;
         *)      printf "  Режим голоса:   ${GREEN}Спотифай (на колонке)${NC}\n" ;;
     esac
+    if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
+        printf "  Яндекс Музыка:  ${YELLOW}голосовой режим заблокирован настройкой${NC}\n"
+    fi
 
     # Soloist API status
     if [ -x "$INSTALL_DIR/bin/soloist" ]; then
@@ -209,6 +214,50 @@ cmd_status() {
             printf "%s\n" "$STATUS_OUT" | sed 's/^/  /'
         fi
     fi
+
+    # OAuth consent for the personal Spotify library is separate from the
+    # Soloist Connect login shown above. Report the saved refresh authorization
+    # lifetime without printing or refreshing any credentials.
+    _STATUS_OAUTH_ENABLED=$(
+        if [ -f "$CONF_DIR/spotify_api.conf" ]; then
+            . "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
+            printf '%s\n' "${SPOTIFY_OAUTH_ENABLED:-off}"
+        else
+            printf 'off\n'
+        fi
+    )
+    case "$_STATUS_OAUTH_ENABLED" in
+        1|on|yes|true)
+            printf "\n${BOLD}Spotify OAuth библиотеки:${NC}\n"
+            _OAUTH_FILE="$DATA_ROOT/spotify_oauth.conf"
+            _OAUTH_REFRESH=$(sed -n 's/^refresh_token=//p' "$_OAUTH_FILE" 2>/dev/null | head -n 1)
+            if [ -z "$_OAUTH_REFRESH" ]; then
+                printf "  Вход: ${YELLOW}не выполнен${NC} — запустите soloist auth\n"
+            else
+                _OAUTH_ISSUED=$(sed -n 's/^authorized_at=//p' "$_OAUTH_FILE" 2>/dev/null | head -n 1)
+                case "$_OAUTH_ISSUED" in ''|*[!0-9]*) _OAUTH_ISSUED=0;; esac
+                _OAUTH_NOW=$(date +%s 2>/dev/null || echo 0)
+                case "$_OAUTH_NOW" in ''|*[!0-9]*) _OAUTH_NOW=0;; esac
+                if [ "$_OAUTH_ISSUED" -gt 0 ] && [ "$_OAUTH_NOW" -gt 0 ] &&
+                   [ "$_OAUTH_ISSUED" -le "$((_OAUTH_NOW + 300))" ]; then
+                    _OAUTH_REMAINING=$((_OAUTH_ISSUED + 15552000 - _OAUTH_NOW))
+                    if [ "$_OAUTH_REMAINING" -gt 0 ]; then
+                        _OAUTH_DAYS=$((_OAUTH_REMAINING / 86400))
+                        _OAUTH_HOURS=$(((_OAUTH_REMAINING % 86400) / 3600))
+                        printf "  Вход: ${GREEN}выполнен${NC} (токен сохранён)\n"
+                        printf "  До повторной авторизации: примерно %s дн. %s ч.\n" "$_OAUTH_DAYS" "$_OAUTH_HOURS"
+                    else
+                        printf "  Вход: ${RED}срок авторизации истёк${NC} — запустите soloist auth\n"
+                    fi
+                else
+                    printf "  Вход: ${YELLOW}токен сохранён, срок неизвестен${NC} — запустите soloist auth\n"
+                fi
+            fi
+            ;;
+        *)
+            printf "\n${BOLD}Spotify OAuth библиотеки:${NC} выключен (режим плейлиста)\n"
+            ;;
+    esac
 
     # Current Track
     if [ -f "$DATA_ROOT/requests/track" ]; then
@@ -286,6 +335,11 @@ doctor_events() {
         /^\[bridge\] Quasar (socket error|connection closed), reconnecting\.\.\.$/ {print "quasar_reconnecting"}
         /^\[bridge\] Quasar 9910 volume_set unconfirmed on 9921; falling back to ALSA amixer volume$/ {print "quasar_volume_fallback_amixer"}
         /^\[bridge\] Alice TTS cancelled: ALSA SHM still present or inaccessible$/ {print "tts_waiting_for_alsa"}
+        /^\[bridge\] Pausing Spotify briefly for Alice TTS$/ {print "spotify_paused_for_tts"}
+        /^\[bridge\] Keeping Spotify playing under Alice TTS ducking$/ {print "spotify_overlay_tts"}
+        /^\[bridge\] Quasar audio path ready for Alice TTS$/ {print "tts_audio_ready"}
+        /^\[bridge\] Quasar audio readiness timed out; sending Alice TTS anyway$/ {print "tts_audio_timeout"}
+        /^\[bridge\] Resuming Spotify after Alice TTS$/ {print "spotify_resumed_after_tts"}
         /^\[bridge\] Action: PLAYLIST SEARCH$/ {print "playlist_request"}
         /^\[bridge\] Action: ENQUEUE TRACK / {print "voice_enqueue"}
         /^\[bridge\] Action: RESTART TRACK \(seek 0\)$/ {print "voice_restart"}
@@ -295,7 +349,7 @@ doctor_events() {
         /^\[search\] HTTP transport failed; playback unchanged$/ {print "spotify_transport_failed"}
         /^\[search\] HTTP [1-5][0-9][0-9]; playback unchanged$/ {print "spotify_http_" substr($3, 1, 3)}
         /^\[search\] Spotify cooldown active; request discarded$/ {print "spotify_rate_limited"}
-        /^\[control\] action=(play|pause|next|prev|toggle|seek|volume|repeat|shuffle|auto-next|auto-repeat|radio|enqueue|add-to-queue|deactivate) stage=(admission|now|activate|selection|dispatch) status=[0-9][0-9]?[0-9]?$/ {
+        /^\[control\] action=(play|play-handoff|pause|next|prev|toggle|seek|volume|repeat|shuffle|auto-next|auto-repeat|radio|enqueue|add-to-queue|deactivate) stage=(admission|now|activate|selection|dispatch) status=[0-9][0-9]?[0-9]?$/ {
             print "control_failure", $2, $3, $4
         }
         {
@@ -475,6 +529,10 @@ cmd_doctor() {
 read_voice_mode_state() {
     _mode_state_f="$DATA_ROOT/requests/mode_state"
     _raw_mode=""
+    if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
+        printf 'spotify\n'
+        return
+    fi
     if [ -f "$_mode_state_f" ]; then
         _raw_mode=$(LC_ALL=C tr -cd 'A-Za-z' < "$_mode_state_f" 2>/dev/null || true)
     fi
@@ -506,6 +564,10 @@ cmd_mode() {
             printf "${GREEN}Режим Спотифай: поиск и управление воспроизводятся на колонке.${NC}\n"
             ;;
         yandex|alice|off|passive)
+            if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
+                printf "Яндекс Музыка отключена в soloist setup; переключение режима заблокировано.\n" >&2
+                return 1
+            fi
             mkdir -p "$REQ_DIR"
             printf 'yandex\n' > "$STATE_FILE"
             printf 'yandex\n' > "$REQ_FILE"
@@ -788,7 +850,7 @@ cmd_update() {
         exit 1
     fi
     for required in bin/soloist bin/soloist-bridge bin/curl lib64/ld-linux-aarch64.so.1 \
-                    scripts/soloist-cli scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/stop.sh scripts/status.sh \
+                    scripts/soloist-cli scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/spotify-library.sh scripts/stop.sh scripts/status.sh \
                     scripts/soloist-ram-guard.sh scripts/migrate-standalone-guard.sh scripts/migrate-standalone-start.sh; do
         if ! grep -Fx "./$required" "$UPDATE_DIR/files" >/dev/null &&
            ! grep -Fx "$required" "$UPDATE_DIR/files" >/dev/null; then
@@ -989,6 +1051,8 @@ cmd_setup() {
     CURR_CID=""
     CURR_CSECRET=""
     CURR_MARKET=""
+    CURR_OAUTH_ENABLED="off"
+    CURR_DISABLE_YANDEX_MUSIC="off"
     CURR_LED_VIS=""
     CURR_LED_ANIM=""
     CURR_VOICE_MODE=""
@@ -996,12 +1060,18 @@ cmd_setup() {
         . "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
         CURR_CID="${SPOTIFY_CLIENT_ID:-}"
         CURR_CSECRET="${SPOTIFY_CLIENT_SECRET:-}"
+        CURR_OAUTH_ENABLED="${SPOTIFY_OAUTH_ENABLED:-off}"
+        CURR_DISABLE_YANDEX_MUSIC="${DISABLE_YANDEX_MUSIC:-off}"
         case "${SPOTIFY_MARKET:-}" in [A-Za-z][A-Za-z]) CURR_MARKET=$SPOTIFY_MARKET ;; esac
         case "${LED_VISUALIZER:-}" in ''|*[!A-Za-z0-9_-]*) ;; *) CURR_LED_VIS=$LED_VISUALIZER ;; esac
         _raw_anim="${LED_ANIMATIONS:-${LED_FX:-}}"
         case "$_raw_anim" in ''|*[!A-Za-z0-9_-]*) ;; *) CURR_LED_ANIM=$_raw_anim ;; esac
         case "${VOICE_MODE:-}" in ''|*[!A-Za-z0-9_-]*) ;; *) CURR_VOICE_MODE=$VOICE_MODE ;; esac
     fi
+    case "$(printf '%s' "$CURR_DISABLE_YANDEX_MUSIC" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+        1|on|yes|true) CURR_DISABLE_YANDEX_MUSIC=on ;;
+        *) CURR_DISABLE_YANDEX_MUSIC=off ;;
+    esac
 
     CURR_FAV=""
     if [ -f "$DATA_ROOT/favorites.uri" ]; then
@@ -1108,49 +1178,163 @@ cmd_setup() {
     if [ -z "$NEW_CID" ] || [ -z "$NEW_CSECRET" ]; then
         printf "${YELLOW}   [!] Без ключей Web API голосовой поиск («Алиса, включи песню...») не работает,${NC}\n"
         printf "${YELLOW}       но воспроизведение через приложение Spotify (Connect) будет работать.${NC}\n"
+        printf "${YELLOW}       При выборе OAuth ниже мастер запросит эти ключи для доступа к библиотеке.${NC}\n"
     fi
     printf "\n"
 
-    # 4. Favorites playlist URI
-    printf "${BOLD}4. Плейлист для «Любимые треки» / «Мне нравится» (опционально)${NC}\n"
-    printf "   У Spotify нет прямой ссылки на раздел «Любимые треки» для запуска с нуля.\n"
-    printf "   Создайте отдельный обычный плейлист в Spotify и вставьте ссылку на него (open.spotify.com/playlist/...) или spotify:playlist:...\n"
-    NEW_FAV="$CURR_FAV"
+    # 4. Choose the Liked Songs setup path
+    printf "${BOLD}4. Любимые треки Spotify${NC}\n"
+    printf "   Выберите один способ работы с любимыми треками:\n"
+    printf "   1. Плейлист — без OAuth аккаунта. Создайте отдельный плейлист и вставьте ссылку.\n"
+    printf "   2. Авторизация — запуск и очередь любимых треков, голосовые лайки.\n"
+    printf "      OAuth нужен, потому что ключ Web API для поиска не даёт доступа к вашей библиотеке.\n"
+    case "$CURR_OAUTH_ENABLED" in 1|on|yes|true) _liked_default=2;; *) _liked_default=1;; esac
     while true; do
-        if [ -n "$CURR_FAV" ]; then
-            printf "   URI/ссылка [Enter — оставить %s, или 'clear']: " "$CURR_FAV"
-        else
-            printf "   URI/ссылка [Enter — пропустить]: "
-        fi
+        printf "   Выбор [1 или 2, Enter — %s]: " "$_liked_default"
         _read_ok=1
-        IFS= read -r _in_fav || _read_ok=0
-        _in_fav=$(trim_ws "${_in_fav:-}")
-        if [ -z "$_in_fav" ]; then
-            break
-        elif [ "$_in_fav" = "clear" ] || [ "$_in_fav" = "-" ]; then
-            NEW_FAV=""
-            break
-        elif _norm=$(normalize_favorites_uri "$_in_fav"); then
-            NEW_FAV="$_norm"
-            break
-        else
-            if [ "$_read_ok" = 0 ]; then
-                printf "\n${RED}Ошибка: некорректный URI плейлиста (EOF).${NC}\n" >&2
-                exit 1
-            fi
-            printf "${RED}   Не удалось распознать URI избранного или ссылку на плейлист.${NC}\n"
-        fi
+        IFS= read -r _in_liked_mode || _read_ok=0
+        _in_liked_mode=$(trim_ws "${_in_liked_mode:-}")
+        [ -n "$_in_liked_mode" ] || _in_liked_mode="$_liked_default"
+        case "$_in_liked_mode" in
+            1) NEW_OAUTH_ENABLED=off; break;;
+            2) NEW_OAUTH_ENABLED=on; break;;
+            *)
+                if [ "$_read_ok" = 0 ]; then
+                    printf "\n${RED}Ошибка: выберите 1 или 2.${NC}\n" >&2
+                    exit 1
+                fi
+                printf "${RED}   Введите 1 или 2.${NC}\n"
+                ;;
+        esac
     done
+
+    if [ "$NEW_OAUTH_ENABLED" = on ]; then
+        if [ -z "$NEW_CID" ] || [ -z "$NEW_CSECRET" ]; then
+            printf "   Для OAuth нужны Client ID и Client Secret вашего приложения Spotify.\n"
+            printf "   Client ID: "
+            IFS= read -r _oauth_cid || _oauth_cid=""
+            _oauth_cid=$(trim_ws "$_oauth_cid")
+            case "$_oauth_cid" in ''|*[!A-Za-z0-9_-]*)
+                printf "${RED}   Некорректный Client ID; выберите пункт 1 или запустите setup снова.${NC}\n" >&2
+                exit 1;;
+            esac
+            printf "   Client Secret: "
+            IFS= read -r _oauth_secret || _oauth_secret=""
+            _oauth_secret=$(trim_ws "$_oauth_secret")
+            case "$_oauth_secret" in ''|*[!A-Za-z0-9_-]*)
+                printf "${RED}   Некорректный Client Secret; выберите пункт 1 или запустите setup снова.${NC}\n" >&2
+                exit 1;;
+            esac
+            NEW_CID="$_oauth_cid"
+            NEW_CSECRET="$_oauth_secret"
+        fi
+        NEW_FAV=""
+        printf "   Алиса сможет запускать очередь любимых треков и добавлять текущие треки в библиотеку.\n"
+        printf "   Spotify запросит чтение библиотеки для очереди и изменение библиотеки для лайков.\n"
+        _auth_current_valid=0
+        _auth_needs_login=0
+        if [ -s "$DATA_ROOT/spotify_oauth.conf" ] &&
+           grep -q '^refresh_token=.' "$DATA_ROOT/spotify_oauth.conf" 2>/dev/null &&
+           [ "$NEW_CID" = "$CURR_CID" ] && [ "$NEW_CSECRET" = "$CURR_CSECRET" ]; then
+            _auth_current_valid=1
+            printf "   Авторизация Spotify уже есть. Сохранить текущую? [Y/n]: "
+            IFS= read -r _keep_oauth || true
+            case "$(trim_ws "${_keep_oauth:-}")" in
+                [nN]|[nN][oO]|н|Н|нет|Нет) _auth_needs_login=1 ;;
+                *) _auth_needs_login=0 ;;
+            esac
+        else
+            _auth_needs_login=1
+        fi
+        if [ "$_auth_needs_login" = 1 ]; then
+            printf "\n   Сохраняю OAuth-настройки и сразу запускаю авторизацию — до проверки сети.\n"
+            (
+                umask 077
+                cat > "$CONF_DIR/spotify_api.conf" << EOF
+SPOTIFY_CLIENT_ID='$NEW_CID'
+SPOTIFY_CLIENT_SECRET='$NEW_CSECRET'
+SPOTIFY_OAUTH_ENABLED='on'
+DISABLE_YANDEX_MUSIC='$CURR_DISABLE_YANDEX_MUSIC'
+EOF
+                if [ -n "$CURR_MARKET" ]; then
+                    printf "SPOTIFY_MARKET='%s'\n" "$CURR_MARKET" >> "$CONF_DIR/spotify_api.conf"
+                fi
+                if [ -n "$CURR_LED_VIS" ]; then
+                    printf "LED_VISUALIZER='%s'\n" "$CURR_LED_VIS" >> "$CONF_DIR/spotify_api.conf"
+                fi
+                if [ -n "$CURR_LED_ANIM" ]; then
+                    printf "LED_ANIMATIONS='%s'\n" "$CURR_LED_ANIM" >> "$CONF_DIR/spotify_api.conf"
+                fi
+                if [ -n "$CURR_VOICE_MODE" ]; then
+                    printf "VOICE_MODE='%s'\n" "$CURR_VOICE_MODE" >> "$CONF_DIR/spotify_api.conf"
+                fi
+                chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
+            )
+            if cmd_spotify_library auth; then
+                OAUTH_AUTH_COMPLETED=1
+            else
+                if [ "$_auth_current_valid" != 1 ]; then
+                    rm -f "$DATA_ROOT/spotify_oauth.conf"
+                fi
+                printf "   Авторизация пока не завершена. После сетевой настройки можно повторить: soloist auth\n"
+            fi
+        else
+            printf "   Авторизация Spotify уже сохранена; повторный вход не требуется.\n"
+        fi
+    else
+        printf "   Плейлист нужен для запуска любимых треков; доступ к аккаунту Spotify не запрашивается.\n"
+        NEW_FAV="$CURR_FAV"
+        while true; do
+            if [ -n "$CURR_FAV" ]; then
+                printf "   URI/ссылка [Enter — оставить %s]: " "$CURR_FAV"
+            else
+                printf "   Ссылка на плейлист или spotify:playlist:...: "
+            fi
+            _read_ok=1
+            IFS= read -r _in_fav || _read_ok=0
+            _in_fav=$(trim_ws "${_in_fav:-}")
+            if [ -z "$_in_fav" ] && [ -n "$CURR_FAV" ]; then
+                break
+            elif _norm=$(normalize_favorites_uri "$_in_fav"); then
+                NEW_FAV="$_norm"
+                break
+            elif [ "$_read_ok" = 0 ]; then
+                printf "\n${RED}Ошибка: требуется ссылка на плейлист для пункта 1.${NC}\n" >&2
+                exit 1
+            else
+                printf "${RED}   Вставьте ссылку или URI обычного Spotify-плейлиста.${NC}\n"
+            fi
+        done
+    fi
     printf "\n"
 
-    # 5. SNI Proxy
+    # 5. Yandex Music handoff
+    printf "${BOLD}5. Запретить переключение на Яндекс Музыку${NC}\n"
+    printf "   В режиме Яндекс Quasar забирает аудиовыход колонки; из-за этого Spotify может перестать играть.\n"
+    printf "   При включении Soloist оставит режим Spotify и не передаст музыкальные запросы Яндекс Музыке.\n"
+    printf "   Погода, сценарии и команды умного дома по-прежнему передаются Алисе.\n"
+    printf "   Яндекс Музыка не удаляется с колонки — блокируется только её голосовой режим в Soloist.\n"
+    if [ "$CURR_DISABLE_YANDEX_MUSIC" = on ]; then
+        printf "   Сейчас запрет включён. Оставить включённым? [Y/n]: "
+    else
+        printf "   Включить запрет переключения на Яндекс Музыку? [y/N]: "
+    fi
+    IFS= read -r _in_disable_yandex || true
+    case "$(trim_ws "${_in_disable_yandex:-}")" in
+        [yY]|[yY][eE][sS]|д|Д|да|Да) NEW_DISABLE_YANDEX_MUSIC=on ;;
+        [nN]|[nN][oO]|н|Н|нет|Нет) NEW_DISABLE_YANDEX_MUSIC=off ;;
+        *) NEW_DISABLE_YANDEX_MUSIC="$CURR_DISABLE_YANDEX_MUSIC" ;;
+    esac
+    printf "\n"
+
+    # 6. SNI Proxy
     _hosts_file="${SOLOIST_HOSTS_FILE:-/etc/hosts}"
     _sni_on=0
     grep -q "5.175.161.40" "$_hosts_file" 2>/dev/null && _sni_on=1 || true
     if [ -f "$CONF_DIR/spotify-network.conf" ] && grep -q '^SOLOIST_NETWORK_MODE="*auto"*$' "$CONF_DIR/spotify-network.conf"; then
         _sni_on=1
     fi
-    printf "${BOLD}5. Встроенный SNI-прокси для обхода блокировки 403 (/etc/hosts)${NC}\n"
+    printf "${BOLD}6. Встроенный SNI-прокси для обхода блокировки 403 (/etc/hosts)${NC}\n"
     if [ -f "$INSTALL_DIR/scripts/spotify-network.sh" ]; then
         printf "   Проверка Spotify API и прокси (может занять до минуты)...\n"
         _net_recommend=$(SOLOIST_NET_BASE="$INSTALL_DIR" sh "$INSTALL_DIR/scripts/spotify-network.sh" recommend)
@@ -1214,6 +1398,8 @@ EOF
             cat > "$CONF_DIR/spotify_api.conf" << EOF
 SPOTIFY_CLIENT_ID='$NEW_CID'
 SPOTIFY_CLIENT_SECRET='$NEW_CSECRET'
+SPOTIFY_OAUTH_ENABLED='$NEW_OAUTH_ENABLED'
+DISABLE_YANDEX_MUSIC='$NEW_DISABLE_YANDEX_MUSIC'
 EOF
             if [ -n "$CURR_MARKET" ]; then
                 printf "SPOTIFY_MARKET='%s'\n" "$CURR_MARKET" >> "$CONF_DIR/spotify_api.conf"
@@ -1230,7 +1416,47 @@ EOF
             chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
         )
     elif [ "$_in_cid" = "clear" ] || [ "$_in_cid" = "-" ]; then
-        rm -f "$CONF_DIR/spotify_api.conf"
+        if [ "$NEW_DISABLE_YANDEX_MUSIC" = on ]; then
+            (
+                umask 077
+                cat > "$CONF_DIR/spotify_api.conf" << EOF
+SPOTIFY_OAUTH_ENABLED='off'
+DISABLE_YANDEX_MUSIC='on'
+EOF
+                chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
+            )
+        else
+            rm -f "$CONF_DIR/spotify_api.conf"
+        fi
+    elif [ -f "$CONF_DIR/spotify_api.conf" ] || [ "$NEW_DISABLE_YANDEX_MUSIC" = on ]; then
+        (
+            umask 077
+            cat > "$CONF_DIR/spotify_api.conf" << EOF
+SPOTIFY_OAUTH_ENABLED='$NEW_OAUTH_ENABLED'
+DISABLE_YANDEX_MUSIC='$NEW_DISABLE_YANDEX_MUSIC'
+EOF
+            if [ -n "$CURR_MARKET" ]; then
+                printf "SPOTIFY_MARKET='%s'\n" "$CURR_MARKET" >> "$CONF_DIR/spotify_api.conf"
+            fi
+            if [ -n "$CURR_LED_VIS" ]; then
+                printf "LED_VISUALIZER='%s'\n" "$CURR_LED_VIS" >> "$CONF_DIR/spotify_api.conf"
+            fi
+            if [ -n "$CURR_LED_ANIM" ]; then
+                printf "LED_ANIMATIONS='%s'\n" "$CURR_LED_ANIM" >> "$CONF_DIR/spotify_api.conf"
+            fi
+            if [ -n "$CURR_VOICE_MODE" ]; then
+                printf "VOICE_MODE='%s'\n" "$CURR_VOICE_MODE" >> "$CONF_DIR/spotify_api.conf"
+            fi
+            chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
+        )
+    fi
+
+    if [ "$NEW_OAUTH_ENABLED" != on ]; then
+        rm -f "$DATA_ROOT/spotify_oauth.conf"
+    elif [ "$NEW_CID" != "$CURR_CID" ] || [ "$NEW_CSECRET" != "$CURR_CSECRET" ]; then
+        if [ "${OAUTH_AUTH_COMPLETED:-0}" != 1 ]; then
+            rm -f "$DATA_ROOT/spotify_oauth.conf"
+        fi
     fi
 
     if [ -n "$NEW_FAV" ]; then
@@ -1245,12 +1471,26 @@ EOF
     printf "${GREEN}Настройки сохранены!${NC}\n"
     printf "  Конфиг:  %s\n" "$CONF_DIR"
     printf "  Данные:  %s\n" "$DATA_ROOT"
+    if [ "$NEW_OAUTH_ENABLED" = on ] && [ ! -s "$DATA_ROOT/spotify_oauth.conf" ]; then
+        printf "  Чтобы подключить аккаунт и выдать разрешение, выполните: ${CYAN}soloist auth${NC}\n"
+    fi
 
     if [ "${SOLOIST_SETUP_NO_RESTART:-0}" != 1 ]; then
         printf "\n"
         cmd_restart
     fi
     printf "\nПроверить работу: ${CYAN}soloist status${NC}\n"
+}
+
+cmd_spotify_library() {
+    _action="$1"
+    _script="$INSTALL_DIR/scripts/spotify-library.sh"
+    if [ ! -f "$_script" ]; then
+        printf "Скрипт управления личной библиотекой не найден. Обновите Soloist.\n" >&2
+        return 1
+    fi
+    SOLOIST_BASE_DIR="$INSTALL_DIR" SOLOIST_CONF_DIR="$CONF_DIR" SOLOIST_DATA_ROOT="$DATA_ROOT" \
+        sh "$_script" "$_action"
 }
 
 cmd_network() {
@@ -1317,6 +1557,9 @@ case "${1:-}" in
     led)
         shift
         cmd_led "$@"
+        ;;
+    auth|spotify-auth)
+        cmd_spotify_library auth
         ;;
     restart|res)
         cmd_restart

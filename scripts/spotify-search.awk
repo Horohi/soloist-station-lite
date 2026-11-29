@@ -1,4 +1,4 @@
-# Read Spotify's search response and print at most one playable catalog URI.
+# Read a Spotify response and print at most one playable track URI.
 # Run with LC_ALL=C. JSON strings are decoded to UTF-8 before comparing names.
 {
     if (length(json) + length($0) >= 524288) { oversized = 1; exit 2 }
@@ -11,10 +11,41 @@ END {
     skip_space()
     if (!root || pos <= length(json) || !is_object(root) || member(root, "error")) exit 2
 
+    if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "1") {
+        item = member(root, "item")
+        uri = field(item, "uri")
+        item_type = field(item, "type")
+        playback_type = field(root, "currently_playing_type")
+        if (uri !~ /^spotify:track:[A-Za-z0-9]+$/ ||
+            length(uri) != length("spotify:track:") + 22 ||
+            (item_type != "" && item_type != "track") ||
+            (playback_type != "" && playback_type != "track")) exit 1
+        print uri
+        exit 0
+    }
+
     if (collection != "") {
         uri = field(member(root, "item"), "uri")
         if (field(member(root, "context"), "uri") != collection ||
             uri !~ /^spotify:track:[A-Za-z0-9]+$/ || length(uri) != length("spotify:track:") + 22) exit 1
+        exit 0
+    }
+
+    if (ENVIRON["SOLOIST_SAVED_TRACKS"] == "1") {
+        items = member(root, "items")
+        if (!is_array(items)) exit 2
+        for (i = items + 1; i < after[items]; i = after[i]) {
+            track = member(i, "track")
+            uri = field(track, "uri")
+            name = field(track, "name")
+            # A saved item can remain in the library after Spotify makes it
+            # unavailable in the account's market.  Sending such a URI to the
+            # Connect player makes its ctl endpoint reject the whole request.
+            if (flag_is(track, "is_playable", "false") || flag_is(track, "is_local", "true") ||
+                uri !~ /^spotify:track:[A-Za-z0-9]+$/ ||
+                length(uri) != length("spotify:track:") + 22 || name == "") continue
+            print uri
+        }
         exit 0
     }
 

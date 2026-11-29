@@ -584,6 +584,79 @@ static int is_valid_queue_query(const char *q) {
     return 1;
 }
 
+/* Remove the current Spotify track from the user's library. Check this before
+ * the save matcher because phrases such as "мне больше не нравится" contain
+ * the shorter positive phrase as a substring. */
+static int is_unlike_current_request(const char *lower) {
+    return str_contains(lower, "мне больше не нравится") ||
+           str_contains(lower, "мне больше не нравятся") ||
+           str_contains(lower, "мне разонравился") ||
+           str_contains(lower, "мне разонравилась") ||
+           str_contains(lower, "убери лайк") ||
+           str_contains(lower, "убрать лайк") ||
+           str_contains(lower, "сними лайк") ||
+           str_contains(lower, "снять лайк") ||
+           str_contains(lower, "удали лайк") ||
+           str_contains(lower, "удали трек") ||
+           str_contains(lower, "отмени лайк") ||
+           str_contains(lower, "убери сердечко") ||
+           str_contains(lower, "убери из любим") ||
+           str_contains(lower, "удали из любим") ||
+           str_contains(lower, "убери из избран") ||
+           str_contains(lower, "удали из избран") ||
+           str_contains(lower, "убери из понравивш") ||
+           str_contains(lower, "удали из понравивш") ||
+           str_contains(lower, "убери этот трек из любим") ||
+           str_contains(lower, "убери эту песню из любим") ||
+           str_contains(lower, "удали этот трек из любим") ||
+           str_contains(lower, "удали эту песню из любим") ||
+           str_contains(lower, "убери этот трек из избран") ||
+           str_contains(lower, "убери эту песню из избран") ||
+           str_contains(lower, "удали этот трек из избран") ||
+           str_contains(lower, "удали эту песню из избран") ||
+           str_contains(lower, "убери этот трек из понравивш") ||
+           str_contains(lower, "убери эту песню из понравивш") ||
+           str_contains(lower, "удали этот трек из понравивш") ||
+           str_contains(lower, "удали эту песню из понравивш");
+}
+
+/* Save the currently playing Spotify track to the user's library. Match common
+ * ways of asking for a like without treating library playback as a save action. */
+static int is_like_current_request(const char *lower) {
+    if (!lower) return 0;
+    char norm[128];
+    str_copy(norm, skip_voice_fillers(lower), sizeof(norm));
+    trim_trailing_voice_punct(norm);
+    if (str_equal(norm, "лайк")) return 1;
+
+    return str_contains(lower, "поставь лайк") ||
+           str_contains(lower, "поставить лайк") ||
+           str_contains(lower, "лайкни") ||
+           str_contains(lower, "поставь сердечко") ||
+           str_contains(lower, "добавь в любимые") ||
+           str_contains(lower, "добавь в любимое") ||
+           str_contains(lower, "добавь в избранное") ||
+           str_contains(lower, "добавь в понравившиеся") ||
+           str_contains(lower, "добавь трек в любим") ||
+           str_contains(lower, "добавь песню в любим") ||
+           str_contains(lower, "добавь текущий трек в любим") ||
+           str_contains(lower, "добавь текущую песню в любим") ||
+           str_contains(lower, "добавь этот трек в любим") ||
+           str_contains(lower, "добавь эту песню в любим") ||
+           str_contains(lower, "добавь этот трек в избран") ||
+           str_contains(lower, "добавь эту песню в избран") ||
+           str_contains(lower, "добавь этот трек в понравивш") ||
+           str_contains(lower, "добавь эту песню в понравивш") ||
+           str_contains(lower, "сохрани этот трек") ||
+           str_contains(lower, "сохрани эту песню") ||
+           str_contains(lower, "сохрани текущий трек") ||
+           str_contains(lower, "сохрани текущую песню") ||
+           str_contains(lower, "мне нравится этот трек") ||
+           str_contains(lower, "мне нравится эта песня") ||
+           str_contains(lower, "сердечко этому треку") ||
+           str_contains(lower, "сердечко этой песне");
+}
+
 /* Extracts `<query>` from voice queue commands:
  *   "поставь следующим <X>", "включи следующей <X>", "добавь в очередь <X>",
  *   "поставь <X> в очередь", etc. Returns 1 and writes clean query if matched. */
