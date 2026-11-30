@@ -84,6 +84,7 @@ cmd_help() {
     printf "Использование: ${CYAN}soloist <команда>${NC}\n\n"
     printf "${BOLD}Команды управления:${NC}\n"
     printf "  ${CYAN}setup${NC}        Интерактивный мастер настройки ключей API, имени колонки и SNI-прокси\n"
+    printf "  ${CYAN}auth${NC} [status|off]  Подключить OAuth Spotify (лайки и «Любимые треки»)\n"
     printf "  ${CYAN}status${NC}       Статус плеера, моста, памяти, подсветки и текущего трека\n"
     printf "  ${CYAN}network${NC} [status|auto|off|check]  Управление SNI-прокси Spotify\n"
     printf "  ${CYAN}doctor${NC} [--offline]  Диагностика для отчёта об ошибке\n"
@@ -161,6 +162,7 @@ run_soloist_ctl() {
 
 cmd_status() {
     printf "${BOLD}=== Spotify Soloist Status ===${NC}\n"
+    printf "  Версия:         ${CYAN}%s${NC}\n" "$(get_current_version)"
 
     # Soloist daemon
     SOLO_PID=$(find_live_pid soloist || true)
@@ -200,6 +202,11 @@ cmd_status() {
         remote) printf "  Режим голоса:   ${CYAN}Пульт (управление активным устройством)${NC}\n" ;;
         *)      printf "  Режим голоса:   ${GREEN}Спотифай (на колонке)${NC}\n" ;;
     esac
+    if [ -s "$DATA_ROOT/spotify_oauth.conf" ]; then
+        printf "  Библиотека OAuth: ${GREEN}подключён${NC}\n"
+    else
+        printf "  Библиотека OAuth: ${YELLOW}не подключён (soloist auth)${NC}\n"
+    fi
 
     # Soloist API status
     if [ -x "$INSTALL_DIR/bin/soloist" ]; then
@@ -289,13 +296,14 @@ doctor_events() {
         /^\[bridge\] Action: PLAYLIST SEARCH$/ {print "playlist_request"}
         /^\[bridge\] Action: ENQUEUE TRACK / {print "voice_enqueue"}
         /^\[bridge\] Action: RESTART TRACK \(seek 0\)$/ {print "voice_restart"}
+        /^\[bridge\] Action: (LIKE|UNLIKE) CURRENT TRACK$/ {print "voice_library"}
         /^\[bridge\] (Voice command triggered:|Action: SEARCH & PLAY query=)/ {print "voice_activity"}
         /^\[search\] (Playlist name not found or ambiguous|No usable match); playback unchanged$/ {print "catalog_no_match"}
         /^\[search\] Cannot filter explicit tracks in a (playlist context|album or artist context); playback unchanged$/ {print "catalog_censorship"}
         /^\[search\] HTTP transport failed; playback unchanged$/ {print "spotify_transport_failed"}
         /^\[search\] HTTP [1-5][0-9][0-9]; playback unchanged$/ {print "spotify_http_" substr($3, 1, 3)}
         /^\[search\] Spotify cooldown active; request discarded$/ {print "spotify_rate_limited"}
-        /^\[control\] action=(play|pause|next|prev|toggle|seek|volume|repeat|shuffle|auto-next|auto-repeat|radio|enqueue|add-to-queue|deactivate) stage=(admission|now|activate|selection|dispatch) status=[0-9][0-9]?[0-9]?$/ {
+        /^\[control\] action=(play|play-remote|play-first|play-first-remote|pause|next|prev|toggle|toggle-remote|seek|volume|repeat|shuffle|auto-next|auto-repeat|radio|enqueue|add-to-queue|like-current|unlike-current|activate|deactivate) stage=(admission|now|activate|shuffle|selection|dispatch) status=[0-9][0-9]?[0-9]?$/ {
             print "control_failure", $2, $3, $4
         }
         {
@@ -679,6 +687,8 @@ cmd_logs() {
         LOG_FILE="/tmp/soloist-bridge.log"
     elif [ "${1:-}" = "search" ] || [ "${1:-}" = "s" ]; then
         LOG_FILE="/tmp/soloist-search.log"
+    elif [ "${1:-}" = "library" ] || [ "${1:-}" = "lib" ]; then
+        LOG_FILE="/tmp/soloist-library.log"
     fi
 
     if [ ! -f "$LOG_FILE" ]; then
@@ -698,7 +708,7 @@ cmd_clean() {
     rm -rf /data/local/tmp/soloist_update* /data/local/tmp/*.tar.gz 2>/dev/null || true
 
     # 2. Clean bloated logs in /tmp
-    for l in /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log; do
+    for l in /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log /tmp/soloist-library.log; do
         if [ -f "$l" ]; then
             tail -n 100 "$l" > "$l.tmp" 2>/dev/null && mv "$l.tmp" "$l" 2>/dev/null || true
         fi
@@ -788,7 +798,7 @@ cmd_update() {
         exit 1
     fi
     for required in bin/soloist bin/soloist-bridge bin/curl lib64/ld-linux-aarch64.so.1 \
-                    scripts/soloist-cli scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/stop.sh scripts/status.sh \
+                    scripts/soloist-cli scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/spotify-library.sh scripts/stop.sh scripts/status.sh \
                     scripts/soloist-ram-guard.sh scripts/migrate-standalone-guard.sh scripts/migrate-standalone-start.sh; do
         if ! grep -Fx "./$required" "$UPDATE_DIR/files" >/dev/null &&
            ! grep -Fx "$required" "$UPDATE_DIR/files" >/dev/null; then
@@ -1115,6 +1125,7 @@ cmd_setup() {
     printf "${BOLD}4. Плейлист для «Любимые треки» / «Мне нравится» (опционально)${NC}\n"
     printf "   У Spotify нет прямой ссылки на раздел «Любимые треки» для запуска с нуля.\n"
     printf "   Создайте отдельный обычный плейлист в Spotify и вставьте ссылку на него (open.spotify.com/playlist/...) или spotify:playlist:...\n"
+    printf "   Для нативных «Любимых треков» и голосовых лайков подключите OAuth командой: ${CYAN}soloist auth${NC}\n"
     NEW_FAV="$CURR_FAV"
     while true; do
         if [ -n "$CURR_FAV" ]; then
@@ -1294,10 +1305,28 @@ cmd_network() {
     esac
 }
 
+cmd_auth() {
+    if [ ! -f "$INSTALL_DIR/scripts/spotify-library.sh" ]; then
+        printf "Скрипт spotify-library.sh не найден.\n" >&2
+        return 1
+    fi
+    _sub="${1:-auth}"
+    case "$_sub" in
+        auth|off|disconnect|logout|status|st) ;;
+        *) printf "Использование: soloist auth [status|off]\n" >&2; return 2 ;;
+    esac
+    SOLOIST_BASE_DIR="$INSTALL_DIR" SOLOIST_CONF_DIR="$CONF_DIR" SOLOIST_DATA_ROOT="$DATA_ROOT" \
+        sh "$INSTALL_DIR/scripts/spotify-library.sh" "$_sub"
+}
+
 # Main entrypoint
 case "${1:-}" in
     setup|configure|wizard)
         cmd_setup
+        ;;
+    auth)
+        shift
+        cmd_auth "$@"
         ;;
     status|st)
         cmd_status

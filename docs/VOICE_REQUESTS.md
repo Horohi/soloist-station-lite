@@ -6,38 +6,26 @@ Personal commands are recognized before catalog search:
 
 | Say after “Алиса, включи…” | Result |
 | --- | --- |
-| “мои любимые треки”, “любимые треки”, “понравившиеся треки”, “мне нравится” | Play the configured Liked Songs collection. |
-| “избранное”, “мое избранное”, “моё избранное”, “избранные треки” | The same saved collection. |
+| “мои любимые треки”, “любимые треки”, “понравившиеся треки”, “мне нравится” | Play native Liked Songs (if `soloist auth` is configured) or the collection/playlist from `favorites.uri`. |
+| “избранное”, “мое избранное”, “моё избранное”, “избранные треки” | The same Liked Songs collection. |
+| “дейлист”, “дэйлист”, “дневной плейлист”, “daylist” | Play Spotify's personalized `daylist` shortcut without extra configuration. |
+| “плейлист … с первого трека”, “любимые треки с начала”, “плейлист с начала” | Disable shuffle and start the target playlist, Liked Songs, or currently playing playlist from the first track. |
 | “волну”, “радио”, “волну по этому треку”, “радио по текущему треку” | Start track radio using the current Soloist item. “Этому” and “текущему” work with both “волну” and “радио”. |
 | “волну по треку Кино Группа крови”, “радио по песне Кино Группа крови” | Search for a track, then start radio seeded by that track. |
 
-These commands do not add a song to the library. An explicit song request such
-as “включи песню любимые треки” remains a normal title search.
+Track library actions are also available without “включи” when OAuth (`soloist auth`) is connected:
+- Save current track: “поставь лайк”, “лайкни”, “поставь сердечко”, “добавь в любимые/избранное”, “мне нравится этот трек”.
+- Remove current track: “убери/удали лайк”, “убери/удали из любимых/избранного”, “мне больше не нравится”.
+An explicit song request such as “включи песню любимые треки” or “включи песню поставь лайк” remains a normal title search.
 
-### Configure Liked Songs once
+### Configure Liked Songs and optional OAuth
 
-Spotify does not provide a shareable link for **Liked Songs** that can start
-playback from scratch. To use commands like «Алиса, включи любимые треки» or
-«избранное» from any state, **create a separate regular Spotify playlist** with
-your favorite tracks and save its link (`https://open.spotify.com/playlist/...`)
-or URI (`spotify:playlist:<22-char-id>`) in `soloist setup` (or write the URI to
-`/data/opt/soloist/data/favorites.uri` / `/data/yam/var/horohi.soloist/favorites.uri`
-and protect it with `chmod 600`).
+Spotify does not provide a shareable external link for **Liked Songs** in its app UI. You have two options for “любимые треки” / “избранное”:
 
-Spotify only exposes Liked Songs internally as `spotify:user:<account>:collection`
-(inspectable via `LD_LIBRARY_PATH=/data/opt/soloist/lib64 /data/opt/soloist/bin/soloist ctl -w 127.0.0.1:9090 now --json`
-while Liked Songs is already playing — check `context.decorations.identity.name`
-and `context.uri`, not `item.uri`). However, that collection URI can only resume
-an already-loaded Liked Songs queue on the speaker; it cannot cold-start Liked
-Songs from another playback context. For reliable playback by voice, use a
-separate regular playlist instead. Capture a fresh URI if switching accounts.
+1. **Optional OAuth (`soloist auth`):** using your existing `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` with Redirect URI `http://127.0.0.1:8888/callback` (Spotify Developer Mode apps require Premium and support up to 5 users), `soloist auth` stores tokens in `spotify_oauth.conf` (`chmod 600`) with a cached `profile_id` and enables native Liked Songs playback plus voice like/unlike actions. Disable anytime with `soloist auth off`.
+2. **Without OAuth (`favorites.uri`):** create a separate regular Spotify playlist with your favorite tracks and save its link (`https://open.spotify.com/playlist/...`) or URI (`spotify:playlist:<22-char-id>`) in `soloist setup` (or write a known `spotify:playlist:...` or `spotify:user:<account>:collection` URI to `/data/opt/soloist/data/favorites.uri` / `/data/yam/var/horohi.soloist/favorites.uri` and protect it with `chmod 600`). Note that `spotify:user:<account>:collection` starts directly on the bundled Soloist client (`dispatch_play_fx "$URI"`). Capture a fresh URI or re-run `soloist auth` if switching accounts.
 
-Missing, empty, oversized or invalid configuration fails without a catalog
-lookup or changing playback. This avoids playing an unrelated song titled
-“любимые треки”. Liked Songs and current-track radio require no Web API
-credentials or OAuth setup beyond the player's existing login. Named-track
-radio uses the normal search credentials and respects its request timeouts,
-token cache, rate-limit cooldown and censorship when selecting the seed.
+Missing, empty, oversized or invalid configuration fails without a catalog lookup or changing playback. This avoids playing an unrelated song titled “любимые треки”. Named-track radio and catalog search use Client Credentials; likes/unlikes and OAuth Liked Songs fallback use the optional user token.
 
 Current radio reads `item.uri` from the local `now --json` response rather than
 using a retained bridge observation or the playlist context. A missing item,

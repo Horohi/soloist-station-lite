@@ -159,6 +159,22 @@ request_now_playback() {
     '
 }
 
+request_play_context() {
+    if [ "$1" = 1 ]; then
+        if [ "$2" = 1 ]; then
+            request_dispatch play-first-remote "$3"
+        else
+            request_dispatch play-first "$3"
+        fi
+    elif [ "$2" = 1 ]; then
+        shift 2
+        request_dispatch play-remote "$@"
+    else
+        shift 2
+        request_dispatch play "$@"
+    fi
+}
+
 request_dispatch() {
     request_traps
     action=$1
@@ -277,11 +293,12 @@ EOF
         return "$result"
     fi
     _remote_play=0
-    if [ "$1" = play-remote ]; then
-        _remote_play=1
-        shift
-        set -- play "$@"
-    fi
+    _start_first=0
+    case "$1" in play-first|play-first-remote) _start_first=1 ;; esac
+    case "$1" in play-remote|play-first-remote) _remote_play=1 ;; esac
+    case "$1" in
+        play-remote|play-first|play-first-remote) shift; set -- play "$@" ;;
+    esac
     if [ "$1" = play ] && [ "$_remote_play" = 0 ]; then
         request_cli activate >/dev/null
         result=$?
@@ -291,6 +308,28 @@ EOF
             return "$result"
         fi
         sleep 0.3 # Allow Alice to release ALSA dmix, as in the bridge's previous play path.
+    fi
+    # Soloist's play URI uses the current shuffle setting when picking a track.
+    if [ "$_start_first" = 1 ]; then
+        request_cli shuffle off >/dev/null
+        result=$?
+        if [ "$result" = 0 ]; then
+            result=1
+            for _attempt in 1 2 3 4 5; do
+                _playback=$(request_cli now --json) || break
+                if printf '%s\n' "$_playback" |
+                    LC_ALL=C awk -v shuffle_disabled=1 -f "$BASE_DIR/scripts/spotify-search.awk"; then
+                    result=0
+                    break
+                fi
+                [ "$_attempt" = 5 ] || sleep 0.1
+            done
+        fi
+        if [ "$result" != 0 ]; then
+            request_report "$action" shuffle "$result"
+            flock -u 8
+            return "$result"
+        fi
     fi
     if [ "$1" = play ] && [ -n "${2:-}" ]; then
         selection_before=$(cat "$STATE_DIR/track" 2>/dev/null)

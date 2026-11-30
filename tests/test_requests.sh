@@ -81,6 +81,7 @@ case "$url" in
             *) case "$query" in
                    first|second|test) body='{"tracks":{"items":[{"name":"'"$query"'","explicit":false,"uri":"spotify:track:TEST123"}]}}';;
                    "любимые треки") body='{"tracks":{"items":[{"name":"Любимые треки","explicit":false,"uri":"spotify:track:TEST123"}]}}';;
+                   mymix|"включи плейлист mymix") body='{"playlists":{"items":[{"name":"MyMix","public":true,"uri":"spotify:playlist:MMMMMMMMMMMMMMMMMMMMMM"}]}}';;
                    *) body='{"tracks":{"items":[{"album":{},"artists":[{"name":"Queen"}],"explicit":false,"name":"Don\u0027t Stop Me Now","track_number":1,"uri":"spotify:track:TEST123"}]}}';;
                esac;;
         esac;;
@@ -290,20 +291,41 @@ for phrase in 'любимые треки' 'мои любимые треки' 'п
 done
 reset
 printf '%s\n' 'spotify:user:account_123-example.4:collection' > "$TEST/app/data/favorites.uri"
-printf '%s\n' '{"context":{"uri":"spotify:user:account_123-example.4:collection"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"}}' > "$TEST/now_state"
 sh "$SEARCH" 'включи понравившиеся треки'
-label='Spotify personal collection resumes its loaded queue without sending a URI'
-check sh -c 'grep -q " play$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
-for state in '{"context":{"uri":"spotify:user:other:collection"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"}}' \
-             '{"context":{"uri":"spotify:user:account_123-example.4:collection"},"item":{"uri":""}}' \
-             '{"context":{"uri":"spotify:user:account_123-example.4:collection"},"item":null}' 'invalid'; do
+label='Spotify personal collection URI in favorites.uri cold-starts directly'
+check sh -c 'grep -q "play spotify:user:account_123-example.4:collection$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
+
+reset
+printf '%s\n' 'spotify:user:account_123-example.4:collection' > "$TEST/app/data/favorites.uri"
+printf '%s\n' '{"status":"playing","options":{"shuffle":false}}' > "$TEST/now_state"
+sh "$SEARCH" 'включи любимые треки с начала'
+label='favorites.uri с начала disables shuffle before starting collection'
+check sh -c 'grep -q "shuffle off$" "$TEST/controls" && grep -q "play spotify:user:account_123-example.4:collection$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
+
+for phrase in 'включи дейлист' 'включи дневной плейлист' 'daylist'; do
     reset
-    printf '%s\n' 'spotify:user:account_123-example.4:collection' > "$TEST/app/data/favorites.uri"
-    printf '%s\n' "$state" > "$TEST/now_state"
-    result=0; sh "$SEARCH" 'включи понравившиеся треки' || result=$?
-    label='Unloaded Spotify personal collection leaves existing playback unchanged'
-    check sh -c '[ "$1" != 0 ] && [ ! -s "$TEST/calls" ] && ! grep -Eq " (activate|play)( |$)" "$TEST/controls"' -- "$result"
+    sh "$SEARCH" "$phrase"
+    label="$phrase plays personalized daylist without catalog lookup or config"
+    check sh -c 'grep -q "play spotify:playlist:37i9dQZF1EP6YuccBxUcC1$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
 done
+
+reset
+printf '%s\n' '{"context":{"uri":"spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"},"options":{"shuffle":false}}' > "$TEST/now_state"
+sh "$SEARCH" 'включи плейлист с начала'
+label='включи плейлист с начала restarts current playlist context with shuffle off'
+check sh -c 'grep -q "shuffle off$" "$TEST/controls" && grep -q "play spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
+
+reset
+printf '%s\n' '{"context":{"uri":"spotify:album:BBBBBBBBBBBBBBBBBBBBBB"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"},"options":{"shuffle":false}}' > "$TEST/now_state"
+result=0; sh "$SEARCH" 'включи плейлист с начала' || result=$?
+label='включи плейлист с начала emits noplaylist when current context is not a playlist'
+check sh -c '[ "$1" != 0 ] && [ "$(cat "$TEST/app/data/requests/tts" 2>/dev/null || true)" = "noplaylist" ] && ! grep -q " play" "$TEST/controls"' -- "$result"
+
+reset
+printf '%s\n' '{"options":{"shuffle":false}}' > "$TEST/now_state"
+sh "$SEARCH" 'включи плейлист MyMix с первого трека'
+label='включи плейлист MyMix с первого трека searches playlist and disables shuffle'
+check sh -c 'grep -q "shuffle off$" "$TEST/controls" && grep -q "play spotify:playlist:MMMMMMMMMMMMMMMMMMMMMM$" "$TEST/controls"'
 for value in missing empty spotify:track:AAAAAAAAAAAAAAAAAAAAAA spotify:playlist:short spotify:user::collection spotify:user:user:collection:extra spotify:user:user:top:collection multiline; do
     reset
     case "$value" in

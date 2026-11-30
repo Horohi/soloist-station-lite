@@ -11,6 +11,38 @@ END {
     skip_space()
     if (!root || pos <= length(json) || !is_object(root) || member(root, "error")) exit 2
 
+    if (ENVIRON["SOLOIST_PROFILE_ID"] == "1") {
+        id = field(root, "id")
+        if (id !~ /^[A-Za-z0-9._-]+$/ || length(id) > 100) exit 1
+        print id
+        exit 0
+    }
+
+    if (ENVIRON["SOLOIST_PLAYLIST_CONTEXT"] == "1") {
+        uri = field(member(root, "context"), "uri")
+        if (!(uri ~ /^spotify:playlist:[A-Za-z0-9]+$/ && length(uri) == length("spotify:playlist:") + 22) &&
+            uri !~ /^spotify:user:[A-Za-z0-9._-]+:collection$/) exit 1
+        print uri
+        exit 0
+    }
+
+    if (shuffle_disabled) exit (flag_is(member(root, "options"), "shuffle", "false") ? 0 : 1)
+
+    if (ENVIRON["SOLOIST_CURRENT_TRACK"] != "") {
+        if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "local" &&
+            (!flag_is(root, "is_active", "true") || field(root, "status") == "stopped")) exit 1
+        item = member(root, "item")
+        uri = field(item, "uri")
+        item_type = field(item, "type")
+        playback_type = field(root, "currently_playing_type")
+        if (uri !~ /^spotify:track:[A-Za-z0-9]+$/ ||
+            length(uri) != length("spotify:track:") + 22 ||
+            (item_type != "" && item_type != "track") ||
+            (playback_type != "" && playback_type != "track")) exit 1
+        print uri
+        exit 0
+    }
+
     if (collection != "") {
         uri = field(member(root, "item"), "uri")
         if (field(member(root, "context"), "uri") != collection ||

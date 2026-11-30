@@ -335,6 +335,37 @@ static unsigned long trim_voice_span_end(const char *s, unsigned long len) {
     return len;
 }
 
+static const char *voice_shuffle_setting(const char *text) {
+    static const char *const enabled[] = {
+        "перемешай", "перемешай треки", "перемешай плейлист",
+        "включи перемешивание", "включи шаффл", "включи shuffle",
+        "случайный порядок", "в случайном порядке",
+        "играй в случайном порядке", "включи случайный порядок",
+        "играй вперемешку", "включи вперемешку", "играй вразнобой"
+    };
+    static const char *const disabled[] = {
+        "по порядку", "играй по порядку", "включи по порядку", "играй треки по порядку",
+        "играй без перемешивания", "без перемешивания", "не перемешивай",
+        "выключи перемешивание", "отключи перемешивание", "убери перемешивание",
+        "выключи шаффл", "отключи шаффл", "выключи shuffle", "отключи shuffle"
+    };
+    if (!text) return 0;
+    text = skip_voice_fillers(text);
+    unsigned long len = trim_voice_span_end(text, str_len(text));
+    const char *polite = " пожалуйста";
+    unsigned long polite_len = str_len(polite);
+    if (len > polite_len && mem_equal(text + len - polite_len, polite, polite_len)) {
+        len = trim_voice_span_end(text, len - polite_len);
+    }
+    for (unsigned long i = 0; i < sizeof(enabled) / sizeof(enabled[0]); i++) {
+        if (len == str_len(enabled[i]) && mem_equal(text, enabled[i], len)) return "on";
+    }
+    for (unsigned long i = 0; i < sizeof(disabled) / sizeof(disabled[0]); i++) {
+        if (len == str_len(disabled[i]) && mem_equal(text, disabled[i], len)) return "off";
+    }
+    return 0;
+}
+
 /* Standalone smart-home lighting color/mode requests (e.g. "включи красный",
  * "поставь фиолетовый в спальне", "включи в спальне зелёный", "включи ночной режим")
  * stay with Alice, while track titles containing color adjectives (e.g.
@@ -582,6 +613,114 @@ static int is_valid_queue_query(const char *q) {
         return 0;
     }
     return 1;
+}
+
+static int starts_with_catalog_play_verb(const char *lower) {
+    static const char *const verbs[] = {
+        "включи", "найди", "сыграй", "запусти", "вруби", "слушать"
+    };
+    if (!lower) return 0;
+    const char *p = skip_voice_fillers(lower);
+    for (unsigned long i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        if (after_voice_word(p, verbs[i])) return 1;
+    }
+    const char *after_put = after_voice_word(p, "поставь");
+    if (after_put &&
+        (str_has_word_prefix(after_put, "песн") ||
+         str_has_word_prefix(after_put, "трек") ||
+         str_has_word_prefix(after_put, "альбом") ||
+         str_has_word_prefix(after_put, "групп") ||
+         str_has_word_prefix(after_put, "исполнител") ||
+         str_has_word_prefix(after_put, "артист") ||
+         str_has_word_prefix(after_put, "плейлист"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int contains_any_phrase(const char *lower, const char *const *phrases, unsigned long count) {
+    for (unsigned long i = 0; i < count; i++) {
+        if (str_contains(lower, phrases[i])) return 1;
+    }
+    return 0;
+}
+
+/* Remove the current Spotify track from the user's library. Check this before
+ * the save matcher because phrases such as "мне больше не нравится" contain
+ * the shorter positive phrase as a substring. */
+static int is_unlike_current_request(const char *lower) {
+    static const char *const phrases[] = {
+        "мне больше не нравится",
+        "мне больше не нравятся",
+        "мне разонравился",
+        "мне разонравилась",
+        "убери лайк",
+        "убрать лайк",
+        "сними лайк",
+        "снять лайк",
+        "удали лайк",
+        "отмени лайк",
+        "убери сердечко",
+        "убери из любим",
+        "удали из любим",
+        "убери из избран",
+        "удали из избран",
+        "убери из понравивш",
+        "удали из понравивш",
+        "убери этот трек из любим",
+        "убери эту песню из любим",
+        "удали этот трек из любим",
+        "удали эту песню из любим",
+        "убери этот трек из избран",
+        "убери эту песню из избран",
+        "удали этот трек из избран",
+        "удали эту песню из избран",
+        "убери этот трек из понравивш",
+        "убери эту песню из понравивш",
+        "удали этот трек из понравивш",
+        "удали эту песню из понравивш"
+    };
+    if (!lower || starts_with_catalog_play_verb(lower)) return 0;
+    return contains_any_phrase(lower, phrases, sizeof(phrases) / sizeof(phrases[0]));
+}
+
+/* Save the currently playing Spotify track to the user's library. Match common
+ * ways of asking for a like without treating library playback as a save action. */
+static int is_like_current_request(const char *lower) {
+    static const char *const phrases[] = {
+        "поставь лайк",
+        "поставить лайк",
+        "лайкни",
+        "поставь сердечко",
+        "добавь в любимые",
+        "добавь в любимое",
+        "добавь в избранное",
+        "добавь в понравившиеся",
+        "добавь трек в любим",
+        "добавь песню в любим",
+        "добавь текущий трек в любим",
+        "добавь текущую песню в любим",
+        "добавь этот трек в любим",
+        "добавь эту песню в любим",
+        "добавь этот трек в избран",
+        "добавь эту песню в избран",
+        "добавь этот трек в понравивш",
+        "добавь эту песню в понравивш",
+        "сохрани этот трек",
+        "сохрани эту песню",
+        "сохрани текущий трек",
+        "сохрани текущую песню",
+        "мне нравится этот трек",
+        "мне нравится эта песня",
+        "сердечко этому треку",
+        "сердечко этой песне"
+    };
+    if (!lower || starts_with_catalog_play_verb(lower)) return 0;
+    char norm[128];
+    str_copy(norm, skip_voice_fillers(lower), sizeof(norm));
+    trim_trailing_voice_punct(norm);
+    if (str_equal(norm, "лайк")) return 1;
+    return contains_any_phrase(lower, phrases, sizeof(phrases) / sizeof(phrases[0]));
 }
 
 /* Extracts `<query>` from voice queue commands:

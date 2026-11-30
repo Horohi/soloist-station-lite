@@ -79,7 +79,7 @@ else
     echo ""
     echo "Как получить за 1 минуту:"
     echo "  1. Откройте: https://developer.spotify.com/dashboard"
-    echo "  2. Нажмите 'Create app' (любое имя, Redirect URI: http://localhost:8888/callback)"
+    echo "  2. Нажмите 'Create app' (любое имя, Redirect URI: http://127.0.0.1:8888/callback)"
     echo "  3. Зайдите в Settings и скопируйте Client ID и Client Secret."
     echo ""
     printf "Введите Spotify Client ID (или Enter для пропуска): "
@@ -191,7 +191,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"

@@ -179,7 +179,12 @@ case "${1:-check}" in
         fi
         mkdir -p "$STATE_DIR" || exit 1
         exec 9>"$STATE_DIR/spotify-network.lock" || exit 1
-        flock -w 10 9 || { echo '[network] Network check is busy; retry disabling.' >&2; exit 1; }
+        _tries=0
+        until flock -n 9; do
+            _tries=$((_tries + 1))
+            [ "$_tries" -lt 20 ] || { echo '[network] Network check is busy; retry disabling.' >&2; exit 1; }
+            sleep 0.5
+        done
         write_hosts '' ;;
     *) echo 'Usage: spotify-network.sh {check|probe [IP]|current|recommend|status|off}' >&2; exit 2 ;;
 esac

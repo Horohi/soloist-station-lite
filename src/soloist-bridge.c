@@ -903,8 +903,12 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         is_claim_speaker_command(lower_buf)) {
         log_msg("[bridge] Action: CLAIM SPEAKER (activate)\n");
         trigger_alice_suppression(quasar_fd, 3000);
-        yandex_music_active = 0;
-        yandex_music_handoff_ms = 0;
+        if (voice_mode == VOICE_MODE_REMOTE) {
+            apply_voice_mode(VOICE_MODE_SPOTIFY);
+        } else {
+            yandex_music_active = 0;
+            yandex_music_handoff_ms = 0;
+        }
         spotify_is_active = 1;
         led_fx_trigger(LED_FX_PLAY);
         run_soloist_cmd("activate");
@@ -996,6 +1000,28 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         return;
     }
 
+    if (is_unlike_current_request(lower_buf)) {
+        if (yandex_music_active) {
+            log_msg("[bridge] Unlike command left for Alice during Yandex Music playback\n");
+            return;
+        }
+        log_msg("[bridge] Action: UNLIKE CURRENT TRACK\n");
+        trigger_alice_suppression(quasar_fd, 4000);
+        run_controller("unlike-current", voice_mode == VOICE_MODE_REMOTE ? "1" : "0");
+        return;
+    }
+
+    if (is_like_current_request(lower_buf)) {
+        if (yandex_music_active) {
+            log_msg("[bridge] Like command left for Alice during Yandex Music playback\n");
+            return;
+        }
+        log_msg("[bridge] Action: LIKE CURRENT TRACK\n");
+        trigger_alice_suppression(quasar_fd, 4000);
+        run_controller("like-current", voice_mode == VOICE_MODE_REMOTE ? "1" : "0");
+        return;
+    }
+
     // Queue commands ("поставь следующим ...", "добавь в очередь ...") run before
     // is_explicit_search() so the leading "поставь"/"включи" does not replace playback.
     char queue_query[512];
@@ -1028,6 +1054,14 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
         led_fx_trigger(LED_FX_PREV);
         run_soloist_cmd2("seek", "0");
+        return;
+    }
+
+    const char *shuffle_opt = can_control_spotify ? voice_shuffle_setting(lower_buf) : 0;
+    if (shuffle_opt) {
+        log_msg(str_equal(shuffle_opt, "on") ? "[bridge] Action: SHUFFLE ON\n" : "[bridge] Action: SHUFFLE OFF\n");
+        trigger_alice_suppression(quasar_fd, 2500);
+        run_soloist_cmd2("shuffle", shuffle_opt);
         return;
     }
 
@@ -1108,25 +1142,6 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
                 if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
                 led_fx_trigger(LED_FX_PREV);
                 run_soloist_cmd("prev");
-                return;
-            }
-
-            // Check SHUFFLE keywords (Instant Action)
-            if (str_contains(lower_buf, "перемешай") ||
-                str_contains(lower_buf, "случайный порядок") ||
-                str_contains(lower_buf, "случайном порядке") ||
-                str_contains(lower_buf, "включи перемешивание")) {
-                log_msg("[bridge] Action: SHUFFLE ON\n");
-                trigger_alice_suppression(quasar_fd, 2500);
-                run_soloist_cmd2("shuffle", "on");
-                return;
-            }
-            if (str_contains(lower_buf, "по порядку") ||
-                str_contains(lower_buf, "выключи перемешивание") ||
-                str_contains(lower_buf, "отключи перемешивание")) {
-                log_msg("[bridge] Action: SHUFFLE OFF\n");
-                trigger_alice_suppression(quasar_fd, 2500);
-                run_soloist_cmd2("shuffle", "off");
                 return;
             }
 
@@ -1281,6 +1296,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
              str_has_word(lower_buf, "шторки") ||
              str_has_word(lower_buf, "шторка") ||
              str_has_word_prefix(lower_buf, "выключател") ||
+             str_has_word_prefix(lower_buf, "сценар") ||
              str_has_word(lower_buf, "реле") ||
              is_smart_color_command(lower_buf))) {
             log_msg("[bridge] Household smart command, ignoring\n");
@@ -1331,19 +1347,30 @@ static void check_tts_request(int quasar_fd) {
     if (!code[0]) return;
 
     const char *phrase = 0;
+    int skip_cooldown = 0;
     if (str_equal(code, "cfg")) phrase = "Нет настроек Спотифай";
     else if (str_equal(code, "net")) phrase = "Нет связи со Спотифай";
     else if (str_equal(code, "limit")) phrase = "Спотифай просит подождать";
     else if (str_equal(code, "auth")) phrase = "Нужно заново войти в Спотифай";
     else if (str_equal(code, "nodev")) phrase = "Нет активного устройства Спотифай";
+    else if (str_equal(code, "playerr")) phrase = "Не удалось запустить плейлист";
+    else if (str_equal(code, "noplaylist")) phrase = "Сейчас не играет плейлист";
+    else if (str_equal(code, "oauth")) phrase = "Подключите доступ к библиотеке Спотифай";
+    else if (str_equal(code, "liked")) { phrase = "Трек добавлен в любимые"; skip_cooldown = 1; }
+    else if (str_equal(code, "already_liked")) { phrase = "Трек уже в любимых"; skip_cooldown = 1; }
+    else if (str_equal(code, "unliked")) { phrase = "Трек убран из любимых"; skip_cooldown = 1; }
+    else if (str_equal(code, "not_liked")) { phrase = "Трека нет в любимых"; skip_cooldown = 1; }
+    else if (str_equal(code, "notrack")) { phrase = "Сейчас никакой трек не играет"; skip_cooldown = 1; }
     if (!phrase) return;
 
-    int64_t tnow = now_ms();
-    if (g_last_error_tts_ms != 0 && tnow >= g_last_error_tts_ms && (tnow - g_last_error_tts_ms) < 15000) {
-        log_msg("[bridge] Error TTS skipped due to 15s cooldown\n");
-        return;
+    if (!skip_cooldown) {
+        int64_t tnow = now_ms();
+        if (g_last_error_tts_ms != 0 && tnow >= g_last_error_tts_ms && (tnow - g_last_error_tts_ms) < 15000) {
+            log_msg("[bridge] Error TTS skipped due to 15s cooldown\n");
+            return;
+        }
+        g_last_error_tts_ms = tnow;
     }
-    g_last_error_tts_ms = tnow;
     send_alice_tts(quasar_fd, phrase);
 }
 

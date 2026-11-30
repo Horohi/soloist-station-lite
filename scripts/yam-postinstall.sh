@@ -56,9 +56,10 @@ if [ "$YAM_ROOT" = "/data/yam" ] && [ -d /etc ]; then
             cp /data/opt/soloist/spotify_api.conf "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
             chmod 600 "$CONF_DIR/spotify_api.conf" 2>/dev/null || true
         fi
-        for item in favorites.uri censorship; do
+        for item in favorites.uri censorship spotify_oauth.conf; do
             if [ -f "/data/opt/soloist/data/$item" ] && [ ! -f "$DATA_ROOT/$item" ]; then
                 cp "/data/opt/soloist/data/$item" "$DATA_ROOT/$item" 2>/dev/null || true
+                [ "$item" != spotify_oauth.conf ] || chmod 600 "$DATA_ROOT/$item" 2>/dev/null || true
             fi
         done
         if [ -f /data/opt/soloist/data/requests/led_state ] && [ ! -f "$DATA_ROOT/requests/led_state" ]; then

@@ -636,6 +636,61 @@ int main(void) {
     check(yandex_music_active == 1 && command_calls == 0 && voice_mode == VOICE_MODE_SPOTIFY,
           "temporary Yandex handoff never deactivates remote Connect device or flips persistent mode");
 
+    // Claiming speaker from remote mode switches voice_mode back to spotify
+    reset_media(); voice_mode = VOICE_MODE_REMOTE; spotify_device_is_active = 0;
+    voice("играй здесь");
+    check(command_calls == 1 && !strcmp(command, "activate") && voice_mode == VOICE_MODE_SPOTIFY && spotify_is_active == 1,
+          "claiming speaker from remote mode switches persistent voice_mode back to spotify");
+
+    // Library like/unlike actions: active local, remote, blocked during Yandex Music, protected from catalog search
+    reset_media();
+    voice("поставь лайк");
+    check(command_calls == 1 && !strcmp(command, "like-current") && !strcmp(command_arg, "0") &&
+          suppressed_calls == 1 && spotify_is_active == 0,
+          "поставь лайк dispatches like-current without flipping spotify_is_active");
+
+    reset_media(); voice_mode = VOICE_MODE_REMOTE;
+    voice("убери лайк");
+    check(command_calls == 1 && !strcmp(command, "unlike-current") && !strcmp(command_arg, "1") &&
+          suppressed_calls == 1 && spotify_is_active == 0,
+          "убери лайк in remote mode dispatches unlike-current with remote flag");
+
+    reset_media(); yandex_music_active = 1;
+    voice("поставь лайк");
+    check(passed_to_alice(), "like command passes to Alice during Yandex Music playback");
+
+    reset_media();
+    voice("удали трек");
+    check(passed_to_alice(), "ambiguous удали трек does not trigger Spotify unlike");
+
+    reset_media();
+    voice("включи песню поставь лайк");
+    check(search_calls == 1 && command_calls == 0,
+          "explicit catalog play verb keeps поставь лайк in search");
+
+    // Expanded shuffle commands + song title protection
+    reset_media();
+    handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+    const char *shuf_on[] = {"включи перемешивание", "включи шаффл", "в случайном порядке"};
+    for (unsigned i = 0; i < sizeof(shuf_on) / sizeof(shuf_on[0]); i++) {
+        clear_calls(); voice(shuf_on[i]);
+        check(command_calls == 1 && !strcmp(command, "shuffle") && !strcmp(command_arg, "on"), shuf_on[i]);
+    }
+    clear_calls(); voice("без перемешивания");
+    check(command_calls == 1 && !strcmp(command, "shuffle") && !strcmp(command_arg, "off"), "без перемешивания");
+
+    reset_media();
+    voice("включи песню по порядку");
+    check(search_calls == 1 && command_calls == 0, "включи песню по порядку searches instead of toggling shuffle");
+
+    // Smart-home scenario phrases stay with Alice while explicit song title searches Spotify
+    reset_media();
+    voice("включи сценарий доброе утро");
+    check(passed_to_alice(), "smart-home scenario command passes to Alice");
+    reset_media();
+    voice("включи песню сценарий");
+    check(search_calls == 1, "explicit track Сценарий still searches Spotify");
+
     // Switching back to spotify mode & non-mode phrases staying untouched
     reset_media(); voice_mode = VOICE_MODE_REMOTE;
     voice("алиса, включи режим спотифай");

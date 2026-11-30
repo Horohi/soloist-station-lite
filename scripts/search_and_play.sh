@@ -87,10 +87,8 @@ dispatch_play_fx() {
     _rc=0
     if [ "$QUEUE" = 1 ]; then
         request_dispatch add-to-queue "$@" || _rc=$?
-    elif [ "$REMOTE" = 1 ]; then
-        request_dispatch play-remote "$@" || _rc=$?
     else
-        request_dispatch play "$@" || _rc=$?
+        request_play_context "${START_FIRST:-0}" "$REMOTE" "$@" || _rc=$?
     fi
     if [ "$_rc" -eq 0 ]; then
         signal_led_fx play
@@ -100,7 +98,9 @@ dispatch_play_fx() {
                 signal_error_tts nodev
             fi
         else
-            check_auth_error_tts || true
+            if ! check_auth_error_tts && { [ "${START_FIRST:-0}" = 1 ] || [ -n "${PLAYLIST_SHORTCUT:-}" ]; }; then
+                signal_error_tts playerr
+            fi
         fi
         signal_led_fx err
     fi
@@ -117,6 +117,24 @@ squeeze() {
 CLEAN=$(printf '%s\n' "$QUERY" | tr '[:upper:]' '[:lower:]' | squeeze | \
     sed -E -e 's/^((алиса,?|давай|пожалуйста)[[:space:]]+)+//' -e 's/[[:space:]]+пожалуйста$//')
 
+# Compatibility path for a bridge binary predating the like-current controller action.
+case "$CLEAN" in
+    'поставь лайк'*|'поставить лайк'*|'лайкни'*|'поставь сердечко'*|\
+    'добавь в любимые'*|'добавь в любимое'*|'добавь в избранное'*|'добавь в понравившиеся'*|\
+    'добавь трек в любимые'*|'добавь песню в любимые'*|\
+    'добавь текущий трек в любим'*|'добавь текущую песню в любим'*|\
+    'добавь этот трек в любим'*|'добавь эту песню в любим'*|\
+    'добавь этот трек в избранное'*|'добавь эту песню в избранное'*|\
+    'добавь этот трек в понравившиеся'*|'добавь эту песню в понравившиеся'*|\
+    'сохрани этот трек'*|'сохрани эту песню'*|'сохрани текущий трек'*|'сохрани текущую песню'*|\
+    'мне нравится этот трек'*|'мне нравится эта песня'*|'сердечко этому треку'*|'сердечко этой песне'*)
+        exec 8>&-
+        exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="$YAM_CONF_DIR" \
+            SOLOIST_DATA_ROOT="$YAM_DATA_ROOT" \
+            sh "$BASE_DIR/scripts/spotify-library.sh" like-current "$GENERATION" "$REMOTE"
+        ;;
+esac
+
 # Strip leading action verb
 TERM=$(printf '%s\n' "$CLEAN" | sed -E 's/^(включи|поставь|сыграй|запусти|найди|слушать|вруби)[[:space:]]+//' | squeeze)
 
@@ -132,9 +150,24 @@ valid_id() {
 }
 
 RADIO=0
+START_FIRST=0
+PLAYLIST_SHORTCUT=
 if [ "$QUEUE" = 0 ]; then
-case "$TERM" in
+FIRST_TERM=$(printf '%s\n' "$TERM" |
+    sed -E 's/[[:space:]]+(с первого трека|с первой песни|с самого начала|с начала|сначала)[.!?]*$//')
+PLAYLIST_TERM=${FIRST_TERM#плейлист }
+URI=
+case "$PLAYLIST_TERM" in
     'любимые треки'|'мои любимые треки'|'понравившиеся треки'|'мне нравится'|'избранное'|'мое избранное'|'моё избранное'|'избранные треки')
+        [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
+        OAUTH_FILE="$YAM_DATA_ROOT/spotify_oauth.conf"
+        [ -f "$OAUTH_FILE" ] || OAUTH_FILE="$BASE_DIR/data/spotify_oauth.conf"
+        if [ -s "$OAUTH_FILE" ]; then
+            exec 8>&-
+            exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="$YAM_CONF_DIR" \
+                SOLOIST_DATA_ROOT="$YAM_DATA_ROOT" \
+                sh "$BASE_DIR/scripts/spotify-library.sh" play-liked "$GENERATION" "$REMOTE" "$START_FIRST"
+        fi
         FAVORITES="$YAM_DATA_ROOT/favorites.uri"
         [ -f "$FAVORITES" ] || FAVORITES="$BASE_DIR/data/favorites.uri"
         [ -f "$FAVORITES" ] || personal_error 'Liked Songs not configured (favorites.uri)'
@@ -142,24 +175,41 @@ case "$TERM" in
         URI=$(cat "$FAVORITES") || personal_error 'Could not read Liked Songs URI'
         case "$URI" in
             spotify:playlist:*)
-                valid_id "${URI#spotify:playlist:}" || personal_error 'Invalid Liked Songs URI';;
+                valid_id "${URI#spotify:playlist:}" || personal_error 'Invalid Liked Songs URI' ;;
             spotify:user:*:collection)
                 collection_user=${URI#spotify:user:}
                 collection_user=${collection_user%:collection}
                 case "$collection_user" in
-                    ''|*[!A-Za-z0-9._-]*) personal_error 'Invalid Liked Songs URI';;
-                esac
-                NOW_STATE=$(request_cli now --json) || personal_error 'Could not read the current Spotify context'
-                if ! printf '%s\n' "$NOW_STATE" |
-                    LC_ALL=C awk -v collection="$URI" -f "$BASE_DIR/scripts/spotify-search.awk"; then
-                    personal_error 'Start Liked Songs on this device in the Spotify app first'
-                fi
-                dispatch_play_fx
-                exit $?;;
-            *) personal_error 'Invalid Liked Songs URI';;
+                    ''|*[!A-Za-z0-9._-]*) personal_error 'Invalid Liked Songs URI' ;;
+                esac ;;
+            *) personal_error 'Invalid Liked Songs URI' ;;
         esac
         dispatch_play_fx "$URI"
-        exit $?;;
+        exit $? ;;
+    daylist|'дейлист'|'дэйлист'|'дей лист'|'дневной плейлист'|'мой дейлист')
+        [ ! -f "$CENSOR_FILE" ] || personal_error 'Cannot filter explicit tracks in a playlist context'
+        PLAYLIST_SHORTCUT=daylist
+        [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
+        dispatch_play_fx 'spotify:playlist:37i9dQZF1EP6YuccBxUcC1'
+        exit $? ;;
+esac
+if [ "$FIRST_TERM" != "$TERM" ]; then
+    case "$FIRST_TERM" in
+        'плейлист')
+            [ ! -f "$CENSOR_FILE" ] || personal_error 'Cannot filter explicit tracks in a playlist context'
+            START_FIRST=1
+            NOW_STATE=$(request_cli now --json) || personal_error 'Could not read the current Spotify context'
+            URI=$(printf '%s\n' "$NOW_STATE" |
+                SOLOIST_PLAYLIST_CONTEXT=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk") ||
+                { signal_error_tts noplaylist; personal_error 'No current Spotify playlist context'; }
+            dispatch_play_fx "$URI"
+            exit $? ;;
+        'плейлист '*)
+            START_FIRST=1
+            TERM="$FIRST_TERM" ;;
+    esac
+fi
+case "$TERM" in
     'волну'|'радио'|'волну по этому треку'|'волну по текущему треку'|'радио по этому треку'|'радио по текущему треку')
         NOW_STATE=$(request_cli now --json) || { request_report radio now "$?"; signal_led_fx err; exit 1; }
         # shortcut: Soloist emits item.uri first; recheck this shape when upgrading its CLI.

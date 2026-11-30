@@ -50,7 +50,8 @@ VERSION="$(awk -F: '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/
 [ -n "$VERSION" ] || { echo "ERROR: Could not parse version from yam.yaml" >&2; exit 1; }
 
 # Ensure native cross-compiled components are up to date
-if [ ! -x "$REPO_DIR/bin/soloist-bridge" ] || [ ! -f "$REPO_DIR/lib64/libsoloist_duck.so" ]; then
+if [ ! -x "$REPO_DIR/bin/soloist-bridge" ] || [ ! -f "$REPO_DIR/lib64/libsoloist_duck.so" ] ||
+   ! make -C "$REPO_DIR" -q bin/soloist-bridge lib64/libsoloist_duck.so >/dev/null 2>&1; then
     make -C "$REPO_DIR" all
 fi
 

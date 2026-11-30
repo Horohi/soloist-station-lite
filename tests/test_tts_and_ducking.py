@@ -266,16 +266,43 @@ int main(void) {{
     CHECK(written_len == 0 && access(g_mock_tts_path, F_OK) != 0,
           "unknown tts error code is unlinked without speaking");
 
-    const char *codes[] = {{"cfg", "limit", "auth", "nodev"}};
-    const char *phrases[] = {{"Нет настроек Спотифай", "Спотифай просит подождать", "Нужно заново войти в Спотифай", "Нет активного устройства Спотифай"}};
-    for (int ci = 0; ci < 4; ci++) {{
+    const char *codes[] = {{"cfg", "limit", "auth", "nodev", "playerr", "noplaylist", "oauth"}};
+    const char *phrases[] = {{
+        "Нет настроек Спотифай",
+        "Спотифай просит подождать",
+        "Нужно заново войти в Спотифай",
+        "Нет активного устройства Спотифай",
+        "Не удалось запустить плейлист",
+        "Сейчас не играет плейлист",
+        "Подключите доступ к библиотеке Спотифай"
+    }};
+    for (int ci = 0; ci < 7; ci++) {{
         mock_now += 20000;
         tf = fopen(g_mock_tts_path, "w"); CHECK(tf != NULL, "create tts req code");
         fprintf(tf, "%s\\n", codes[ci]); fclose(tf);
         written_len = 0;
         check_tts_request(1);
         CHECK(memmem(written_frames, written_len, phrases[ci], strlen(phrases[ci])) != NULL,
-              "allowlisted hard error code emits Russian Alice TTS");
+              "allowlisted error code emits Russian Alice TTS");
+    }}
+
+    // Confirmation library codes bypass the 15s error cooldown and do not start one
+    const char *confirm_codes[] = {{"liked", "already_liked", "unliked", "not_liked", "notrack"}};
+    const char *confirm_phrases[] = {{
+        "Трек добавлен в любимые",
+        "Трек уже в любимых",
+        "Трек убран из любимых",
+        "Трека нет в любимых",
+        "Сейчас никакой трек не играет"
+    }};
+    for (int ci = 0; ci < 5; ci++) {{
+        mock_now += 100;
+        tf = fopen(g_mock_tts_path, "w"); CHECK(tf != NULL, "create tts confirm code");
+        fprintf(tf, "%s\\n", confirm_codes[ci]); fclose(tf);
+        written_len = 0;
+        check_tts_request(1);
+        CHECK(memmem(written_frames, written_len, confirm_phrases[ci], strlen(confirm_phrases[ci])) != NULL,
+              "confirmation code emits Russian Alice TTS immediately without cooldown");
     }}
 
     printf("PASS: track parser & TTS voice checks all passed\\n");
