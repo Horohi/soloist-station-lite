@@ -28,6 +28,14 @@ END {
 
     if (shuffle_disabled) exit (flag_is(member(root, "options"), "shuffle", "false") ? 0 : 1)
 
+    if (playing_context != "") {
+        if (field(root, "status") != "playing" ||
+            field(member(root, "context"), "uri") != playing_context ||
+            field(member(root, "item"), "uri") !~ /^spotify:.+/ ||
+            (remote_playback != 1 && !flag_is(root, "is_active", "true"))) exit 1
+        exit 0
+    }
+
     if (ENVIRON["SOLOIST_CURRENT_TRACK"] != "") {
         if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "local" &&
             (!flag_is(root, "is_active", "true") || field(root, "status") == "stopped")) exit 1

@@ -272,9 +272,11 @@ int main(void) {{
     CHECK(written_len == 0 && access(g_mock_tts_path, F_OK) != 0,
           "unknown tts error code is unlinked without speaking");
 
-    const char *codes[] = {{"cfg", "limit", "auth", "nodev"}};
-    const char *phrases[] = {{"Нет настроек Спотифай", "Спотифай просит подождать", "Нужно заново войти в Спотифай", "Нет активного устройства Спотифай"}};
-    for (int ci = 0; ci < 4; ci++) {{
+    const char *codes[] = {{"cfg", "limit", "auth", "nodev", "radarlink", "discoverylink", "djplay"}};
+    const char *phrases[] = {{"Нет настроек Спотифай", "Спотифай просит подождать", "Нужно заново войти в Спотифай",
+                             "Нет активного устройства Спотифай", "Добавьте ссылку на ваш Радар новинок",
+                             "Добавьте ссылку на ваши Открытия недели", "Не удалось запустить диджея"}};
+    for (size_t ci = 0; ci < sizeof(codes) / sizeof(codes[0]); ci++) {{
         mock_now += 20000;
         tf = fopen(g_mock_tts_path, "w"); CHECK(tf != NULL, "create tts req code");
         fprintf(tf, "%s\\n", codes[ci]); fclose(tf);

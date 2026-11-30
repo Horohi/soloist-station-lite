@@ -94,6 +94,7 @@ cmd_help() {
     printf "  ${CYAN}doctor${NC} [--offline]  Диагностика для отчёта об ошибке\n"
     printf "  ${CYAN}mode${NC} [spotify|yandex|remote|status]  Режим голосового управления и пульта\n"
     printf "  ${CYAN}auth${NC}  Подключить библиотеку Spotify для лайков и запуска любимых треков\n"
+    printf "  ${CYAN}playlist${NC} <подборка> [ссылка]  Сохранить точную ссылку на персональную подборку\n"
     printf "  ${CYAN}led${NC} [on|off|white|rainbow|cyan|green|fx on|fx off|status]  Управление подсветкой и анимациями\n"
     printf "  ${CYAN}restart${NC}      Перезапустить службу Spotify и мост управления\n"
     printf "  ${CYAN}start${NC}        Запустить службу\n"
@@ -342,6 +343,7 @@ doctor_events() {
         /^\[control\] action=(play|play-first|play-first-remote|play-handoff|pause|next|prev|toggle|seek|volume|repeat|shuffle|auto-next|auto-repeat|radio|enqueue|add-to-queue|deactivate) stage=(admission|now|activate|shuffle|selection|dispatch) status=[0-9][0-9]?[0-9]?$/ {
             print "control_failure", $2, $3, $4
         }
+        /^\[control\] action=dj stage=confirm status=1$/ {print "spotify_dj_start_unconfirmed"}
         {
             low = tolower($0)
             if (low !~ /^\[bridge\]/ && low !~ /^\[search\]/ && low !~ /^\[control\]/) {
@@ -1293,6 +1295,37 @@ normalize_favorites_uri() {
     printf 'spotify:playlist:%s\n' "$_pid"
 }
 
+cmd_playlist() (
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        printf 'Использование: soloist playlist <release-radar|discover-weekly|daylist|dj> [ссылка]\n' >&2
+        exit 2
+    fi
+    case "$1" in
+        release-radar|discover-weekly|daylist|dj) shortcut=$1;;
+        *) printf 'Неизвестная подборка. Выберите release-radar, discover-weekly, daylist или dj.\n' >&2; exit 2;;
+    esac
+    if [ "$#" = 2 ]; then
+        link=$2
+    else
+        printf 'Вставьте ссылку на плейлист из Spotify или его URI: '
+        IFS= read -r link || exit 1
+    fi
+    uri=$(normalize_favorites_uri "$link") || uri=
+    case "$uri" in
+        spotify:playlist:*) ;;
+        *) printf 'Нужна ссылка open.spotify.com/playlist/… или URI spotify:playlist:…\n' >&2; exit 2;;
+    esac
+
+    umask 077
+    mkdir -p "$CONF_DIR" || exit 1
+    target="$CONF_DIR/$shortcut.uri"
+    [ ! -d "$target" ] || exit 1
+    tmp=$(mktemp "$CONF_DIR/.$shortcut.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$uri" > "$tmp" && mv -f "$tmp" "$target" || exit 1
+    printf 'Ссылка сохранена для %s. Можно запускать подборку голосом.\n' "$shortcut"
+)
+
 update_hosts_sni() {
     _enable="$1"
     if [ -f "$INSTALL_DIR/scripts/spotify-network.sh" ]; then
@@ -1876,6 +1909,10 @@ case "${1:-}" in
         ;;
     auth|spotify-auth)
         cmd_spotify_library auth
+        ;;
+    playlist)
+        shift
+        cmd_playlist "$@"
         ;;
     restart|res)
         cmd_restart

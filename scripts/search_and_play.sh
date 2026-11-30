@@ -83,12 +83,34 @@ check_auth_error_tts() {
     return 1
 }
 
+confirm_dj_playback() (
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        request_current || exit 1
+        state=$(request_cli now --json) || exit 1
+        if printf '%s\n' "$state" |
+            LC_ALL=C awk -v playing_context="$1" -v remote_playback="$REMOTE" \
+                -f "$BASE_DIR/scripts/spotify-search.awk"; then
+            exit 0
+        fi
+        [ "$attempt" = 10 ] || sleep 0.4
+    done
+    exit 1
+)
+
 dispatch_play_fx() {
     _rc=0
     if [ "$QUEUE" = 1 ]; then
         request_dispatch add-to-queue "$@" || _rc=$?
     else
         request_play_context "$START_FIRST" "$REMOTE" "$@" || _rc=$?
+    fi
+    if [ "$_rc" -eq 0 ] && [ "${PLAYLIST_SHORTCUT:-}" = dj ] && ! confirm_dj_playback "$1"; then
+        request_current || return 0
+        printf '[search] Spotify DJ playback was not confirmed for %s\n' "$1" >> "$LOG"
+        request_report dj confirm 1
+        signal_error_tts djplay
+        signal_led_fx err
+        return 1
     fi
     if [ "$_rc" -eq 0 ]; then
         signal_led_fx play
@@ -157,6 +179,7 @@ if [ "$QUEUE" = 0 ]; then
 FIRST_TERM=$(printf '%s\n' "$TERM" |
     sed -E 's/[[:space:]]+(с первого трека|с первой песни|с самого начала|с начала|сначала)[.!?]*$//')
 PLAYLIST_TERM=${FIRST_TERM#плейлист }
+URI=
 case "$PLAYLIST_TERM" in
     'любимые треки'|'мои любимые треки'|'понравившиеся треки'|'мне нравится'|'избранное'|'мое избранное'|'моё избранное'|'избранные треки')
         [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
@@ -199,11 +222,9 @@ case "$PLAYLIST_TERM" in
         dispatch_play_fx "$URI"
         exit $?;;
     'радар новинок'|'мой радар новинок'|'радар новых релизов'|'новые треки'|'новые песни'|'новые релизы'|'свежие релизы'|'новинки'|'release radar'|'релиз радар')
-        PLAYLIST_SHORTCUT=release-radar
-        URI=spotify:playlist-format:release-radar;;
+        PLAYLIST_SHORTCUT=release-radar;;
     'открытия недели'|'открытие недели'|'мои открытия недели'|'еженедельные открытия'|'discover weekly'|'дискавер викли'|'дискавер уикли')
-        PLAYLIST_SHORTCUT=discover-weekly
-        URI=spotify:playlist-format:discover-weekly;;
+        PLAYLIST_SHORTCUT=discover-weekly;;
     daylist|'дейлист'|'дэйлист'|'дей лист'|'дневной плейлист'|'мой дейлист')
         PLAYLIST_SHORTCUT=daylist
         URI=spotify:playlist:37i9dQZF1EP6YuccBxUcC1;;
@@ -214,18 +235,30 @@ esac
 if [ -n "${PLAYLIST_SHORTCUT:-}" ]; then
     [ ! -f "$CENSOR_FILE" ] || personal_error 'Cannot filter explicit tracks in a playlist context'
     PLAYLIST_OVERRIDE="$YAM_CONF_DIR/$PLAYLIST_SHORTCUT.uri"
+    case "$PLAYLIST_SHORTCUT" in
+        release-radar) LINK_TTS=radarlink;;
+        discover-weekly) LINK_TTS=discoverylink;;
+        *) LINK_TTS=playlistlink;;
+    esac
     if [ -f "$PLAYLIST_OVERRIDE" ]; then
-        [ "$(wc -c < "$PLAYLIST_OVERRIDE")" -le 512 ] || personal_error 'Invalid personal playlist link'
-        URI=$(squeeze < "$PLAYLIST_OVERRIDE") || personal_error 'Could not read personal playlist link'
+        if [ "$(wc -c < "$PLAYLIST_OVERRIDE")" -le 512 ]; then
+            URI=$(squeeze < "$PLAYLIST_OVERRIDE") || URI=
+        else
+            URI=
+        fi
         case "$URI" in
             https://open.spotify.com/playlist/*)
                 URI=${URI#https://open.spotify.com/playlist/}
                 URI=spotify:playlist:${URI%%[?#]*};;
         esac
-        case "$URI" in
-            spotify:playlist:*) valid_id "${URI#spotify:playlist:}" || personal_error 'Invalid personal playlist link';;
-            *) personal_error 'Invalid personal playlist link';;
-        esac
+    fi
+    case "$URI" in
+        spotify:playlist:*) valid_id "${URI#spotify:playlist:}" || URI=;;
+        *) URI=;;
+    esac
+    if [ -z "$URI" ]; then
+        signal_error_tts "$LINK_TTS"
+        personal_error "Missing or invalid personal playlist link for $PLAYLIST_SHORTCUT"
     fi
     [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
     dispatch_play_fx "$URI"

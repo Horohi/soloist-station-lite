@@ -1476,6 +1476,10 @@ static void check_tts_request(int quasar_fd) {
     else if (str_equal(code, "net")) phrase = "Нет связи со Спотифай";
     else if (str_equal(code, "playerr")) phrase = "Не удалось запустить Spotify на колонке";
     else if (str_equal(code, "noplaylist")) phrase = "Не нашла такой плейлист в Спотифай";
+    else if (str_equal(code, "radarlink")) phrase = "Добавьте ссылку на ваш Радар новинок в настройках Солойст";
+    else if (str_equal(code, "discoverylink")) phrase = "Добавьте ссылку на ваши Открытия недели в настройках Солойст";
+    else if (str_equal(code, "playlistlink")) phrase = "Проверьте ссылку на плейлист в настройках Солойст";
+    else if (str_equal(code, "djplay")) phrase = "Не удалось запустить диджея. Попробуйте включить его в приложении Спотифай";
     else if (str_equal(code, "limit")) phrase = "Спотифай просит подождать";
     else if (str_equal(code, "auth")) phrase = "Нужно заново войти в Спотифай";
     else if (str_equal(code, "nodev")) phrase = "Нет активного устройства Спотифай";

@@ -278,6 +278,30 @@ def test_soloist_setup():
             "SOLOIST_SETUP_NO_RESTART": "1",
         }
 
+        cli = str(yam_root / "bin/soloist")
+        conf = yam_root / "etc/horohi.soloist"
+        radar = conf / "release-radar.uri"
+        entered = subprocess.run(
+            [cli, "playlist", "release-radar"],
+            env=setup_env,
+            input="https://open.spotify.com/playlist/BBBBBBBBBBBBBBBBBBBBBB?si=example\n",
+            text=True, capture_output=True,
+        )
+        assert entered.returncode == 0, entered.stderr
+        assert radar.read_text() == "spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB\n"
+        invalid = subprocess.run(
+            [cli, "playlist", "release-radar", "spotify:user:account:collection"],
+            env=setup_env, text=True, capture_output=True,
+        )
+        assert invalid.returncode == 2 and radar.read_text() == "spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB\n"
+        explicit = subprocess.run(
+            [cli, "playlist", "discover-weekly", "spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA"],
+            env=setup_env, text=True, capture_output=True,
+        )
+        assert explicit.returncode == 0, explicit.stderr
+        assert (conf / "discover-weekly.uri").read_text() == "spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA\n"
+        print("PASS soloist playlist saves normalized personal URIs in the YAM config")
+
         # 1. EOF with no configured key must exit non-zero cleanly without hanging
         res_eof = subprocess.run(
             [str(yam_root / "bin/soloist"), "setup"],

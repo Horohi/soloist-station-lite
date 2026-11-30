@@ -247,25 +247,70 @@ sh "$SEARCH" 'включи плейлист daylist' || true
 label='daylist starts the personalized Spotify context without a catalog search'
 check sh -c 'grep -q "play spotify:playlist:37i9dQZF1EP6YuccBxUcC1$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
 
-for shortcut in 'радар новинок' 'новые треки' 'новые релизы' 'открытия недели' 'дейлист' 'диджея'; do
+for shortcut in 'радар новинок' 'новые треки' 'новые релизы' 'открытия недели' 'дейлист'; do
     reset
     case "$shortcut" in
-        'радар новинок'|'новые треки'|'новые релизы') uri=spotify:playlist-format:release-radar;;
-        'открытия недели') uri=spotify:playlist-format:discover-weekly;;
+        'радар новинок'|'новые треки'|'новые релизы') info=radarlink;;
+        'открытия недели') info=discoverylink;;
         'дейлист') uri=spotify:playlist:37i9dQZF1EP6YuccBxUcC1;;
-        'диджея') uri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq;;
     esac
-    sh "$SEARCH" --remote "включи $shortcut"
-    label="$shortcut selects its Spotify Connect shortcut on the remote device"
-    check sh -c '[ "$(cat "$TEST/controls")" = "ctl -w 127.0.0.1:9090 play $1" ] && [ ! -s "$TEST/calls" ]' sh "$uri"
+    if [ -n "${info:-}" ]; then
+        if sh "$SEARCH" --remote "включи $shortcut"; then exit 1; fi
+        label="$shortcut asks for its personal link without activating or searching"
+        check sh -c '[ "$(cat "$TEST/app/data/requests/tts")" = "$1" ] &&
+            [ ! -s "$TEST/controls" ] && [ ! -s "$TEST/calls" ]' sh "$info"
+        info=
+    else
+        sh "$SEARCH" --remote "включи $shortcut"
+        label="$shortcut selects its Spotify Connect shortcut on the remote device"
+        check sh -c '[ "$(cat "$TEST/controls")" = "ctl -w 127.0.0.1:9090 play $1" ] && [ ! -s "$TEST/calls" ]' sh "$uri"
+    fi
 done
+
+reset
+dj_uri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq
+printf '%s\n' '{"status":"playing","is_active":false,"context":{"uri":"'"$dj_uri"'"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"}}' > "$TEST/now_state"
+sh "$SEARCH" --remote 'включи диджея'
+label='DJ reports success only after the requested context is playing on the remote device'
+check sh -c 'grep -q " play $1$" "$TEST/controls" && grep -q " now --json$" "$TEST/controls" &&
+    ! grep -q " activate$" "$TEST/controls" && [ ! -s "$TEST/calls" ] &&
+    [ "$(cat "$TEST/app/data/requests/led_fx")" = play ]' sh "$dj_uri"
+
+reset
+printf '%s\n' '{"status":"paused","is_active":true,"context":{"uri":"'"$dj_uri"'"},"item":{"uri":"spotify:track:AAAAAAAAAAAAAAAAAAAAAA"}}' > "$TEST/now_state"
+if sh "$SEARCH" 'включи dj'; then exit 1; fi
+label='a paused DJ context after accepted playback gives an error instead of a play animation'
+check sh -c 'grep -q " play $1$" "$TEST/controls" && grep -q " now --json$" "$TEST/controls" &&
+    [ "$(cat "$TEST/app/data/requests/tts")" = djplay ] &&
+    [ "$(cat "$TEST/app/data/requests/led_fx")" = err ] &&
+    grep -Fq "[control] action=dj stage=confirm status=1" "$TEST/app/data/requests/control.log"' sh "$dj_uri"
+
+reset
+printf '%s\n' '{"status":"playing","is_active":true,"context":{"uri":"spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA"},"item":{"uri":"spotify:track:BBBBBBBBBBBBBBBBBBBBBB"}}' > "$TEST/now_state"
+if sh "$SEARCH" 'включи dj'; then exit 1; fi
+label='an unrelated playlist already playing is not mistaken for a DJ launch'
+check test "$(cat "$TEST/app/data/requests/tts")" = djplay
 
 reset
 echo 'https://open.spotify.com/playlist/BBBBBBBBBBBBBBBBBBBBBB?si=example' > "$TEST/app/release-radar.uri"
 sh "$SEARCH" --remote 'включи радар новинок'
-label='the account-specific link overrides Release Radar without catalog search'
+label='the account-specific Release Radar starts without catalog search'
 check test "$(cat "$TEST/controls")" = 'ctl -w 127.0.0.1:9090 play spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB'
+
+reset
+echo 'spotify:playlist:invalid' > "$TEST/app/release-radar.uri"
+if sh "$SEARCH" 'включи новые релизы'; then exit 1; fi
+label='an invalid Release Radar link also asks for configuration without changing playback'
+check sh -c '[ "$(cat "$TEST/app/data/requests/tts")" = radarlink ] && [ ! -s "$TEST/controls" ]'
 rm "$TEST/app/release-radar.uri"
+
+reset
+echo 'spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA' > "$TEST/app/discover-weekly.uri"
+sh "$SEARCH" 'включи открытия недели'
+label='the account-specific Discover Weekly starts locally without catalog search'
+check sh -c 'grep -q " activate$" "$TEST/controls" &&
+    grep -q " play spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
+rm "$TEST/app/discover-weekly.uri"
 
 reset
 echo catalog > "$TEST/mode"
