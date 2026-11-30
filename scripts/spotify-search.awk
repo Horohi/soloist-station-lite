@@ -18,6 +18,16 @@ END {
         exit 0
     }
 
+    if (ENVIRON["SOLOIST_PLAYLIST_CONTEXT"] == "1") {
+        uri = field(member(root, "context"), "uri")
+        if (!(uri ~ /^spotify:playlist:[A-Za-z0-9]+$/ && length(uri) == length("spotify:playlist:") + 22) &&
+            uri !~ /^spotify:user:[A-Za-z0-9._-]+:collection$/) exit 1
+        print uri
+        exit 0
+    }
+
+    if (shuffle_disabled) exit (flag_is(member(root, "options"), "shuffle", "false") ? 0 : 1)
+
     if (ENVIRON["SOLOIST_CURRENT_TRACK"] != "") {
         if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "local" &&
             (!flag_is(root, "is_active", "true") || field(root, "status") == "stopped")) exit 1

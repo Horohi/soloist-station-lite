@@ -371,10 +371,11 @@ play_liked_collection() {
     api_request 'https://api.spotify.com/v1/me' || return 1
     _profile_id=$(SOLOIST_PROFILE_ID=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE") || return 1
     _collection="spotify:user:$_profile_id:collection"
-    _play_action=play
-    [ "$REMOTE_MODE" != 1 ] || _play_action=play-remote
     request_current || return 1
-    dispatch_library "$_play_action" "$_collection" || return 1
+    _dispatch_rc=0
+    request_play_context "$START_FIRST" "$REMOTE_MODE" "$_collection" || _dispatch_rc=$?
+    install_library_traps
+    [ "$_dispatch_rc" = 0 ] || return 1
 
     # ctl acknowledges dispatch before Connect switches the playing context.
     _poll=0
@@ -421,13 +422,6 @@ install_library_traps() {
     trap 'exit 143' TERM
 }
 
-dispatch_library() {
-    request_dispatch "$@"
-    _dispatch_rc=$?
-    install_library_traps
-    return "$_dispatch_rc"
-}
-
 load_request_state() {
     . "$BASE_DIR/scripts/request_state.sh"
     install_library_traps
@@ -441,6 +435,7 @@ case "${1:-}" in
         load_request_state
         GENERATION="${2:-$(cat "$STATE_DIR/generation" 2>/dev/null)}"
         REMOTE_MODE="${3:-0}"
+        START_FIRST="${4:-0}"
         request_current || exit 0
         play_liked
         ;;

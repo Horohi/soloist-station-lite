@@ -136,7 +136,6 @@ static void run_soloist_cmd2(const char *s, const char *a) {
     command_calls++; snprintf(command, sizeof(command), "%s", s);
     snprintf(command_arg, sizeof(command_arg), "%s", a ? a : "");
 }
-static void run_toggle(void) { run_soloist_cmd("toggle"); }
 static void run_search_and_play(const char *s) {
     if (!strcmp(s, "включи музыку")) resume_calls++;
     else search_calls++;
@@ -344,11 +343,11 @@ int main(void) {
               search_calls == 0 && resume_calls == 0 && spotify_is_active == 0 && spotify_device_is_active == 0,
               "button or touch resume sends play without claiming local playback");
     }
-    reset_media(); playback_status = 2; last_touch_release_time = mock_now - 100;
+    reset_media(); playback_status = 2; spotify_device_is_active = 1; last_touch_release_time = mock_now - 100;
     input(0x246, 1); input(0x246, 0);
     check(command_calls == 1 && !strcmp(command, "next") && suppressed_calls == 2 && spotify_is_active == 0,
           "double tap sends NEXT without claiming local playback");
-    reset_media(); playback_status = 1; spotify_is_active = 1;
+    reset_media(); playback_status = 1; spotify_is_active = spotify_device_is_active = 1;
     input(164, 1); input(164, 0);
     check(command_calls == 1 && !strcmp(command, "pause") && suppressed_calls == 2 && spotify_is_active == 0,
           "hardware pause retains optimistic reset");
@@ -370,22 +369,33 @@ int main(void) {
     input(0x246, 1); input(0x246, 0);
     check(passed_to_alice() && media_button_activity_ms == 0,
           "touch is left to Alice in Yandex mode when there is no local Spotify cast");
+    reset_media(); input(0x246, 1); input(0x246, 0);
+    handle_native_media_state(2, 0, mock_now);
+    check(resume_calls == 1 && native_pause_calls == 1 && !yandex_music_active,
+          "idle Spotify touch starts local Spotify and suppresses competing native playback");
+    reset_media(); playback_status = 1;
+    handle_spotify_gesture(0, 2);
+    check(resume_calls == 1 && command_calls == 0,
+          "Spotify touch while desktop is playing starts local Spotify instead of pausing desktop");
+    reset_media(); input(0x246, 1); input(0x246, 0);
+    voice("включи яндекс музыку");
+    handle_native_media_state(2, 0, mock_now);
+    check(yandex_music_active && !media_button_activity_ms && !native_pause_calls,
+          "explicit native music request cancels the recent touch guard");
 
     reset_media(); yandex_music_active = 1;
     handle_native_media_state(0, 0, mock_now);
     input(0x246, 1); input(0x246, 0);
-    check(passed_to_alice(), "idle update before native playback starts preserves the requested handoff");
+    check(resume_calls == 1 && !yandex_music_active,
+          "touch reclaims Spotify after an early idle update during a native handoff");
     for (unsigned i = 0; i < sizeof(spotify_button_modes) / sizeof(spotify_button_modes[0]); i++) {
         reset_media(); voice_mode = spotify_button_modes[i]; playback_status = 2;
         handle_native_media_state(2, 0, mock_now);
         handle_native_media_state(1, 0, mock_now);
         input(0x246, 1); input(0x246, 0);
-        check(yandex_music_active && passed_to_alice(), "touch still controls paused native playback");
-        handle_native_media_state(0, 0, mock_now);
-        input(0x246, 1); input(0x246, 0);
         check(!yandex_music_active && command_calls == 1 &&
               !strcmp(command, i ? "play-remote" : "play"),
-              "touch returns to Spotify after a temporary native handoff stops");
+              "touch uses the configured Spotify mode even during paused native playback");
     }
 
     reset_media();
@@ -672,9 +682,9 @@ int main(void) {
     mock_now += 1000;
     spotify_device_is_active = 1; playback_status = 1;
     clear_calls();
-    input(164, 1); input(164, 0);
-    check(command_calls == 1 && !strcmp(command, "pause"),
-          "manual Spotify Connect cast on speaker keeps hardware pause working in Yandex mode");
+    input(0x246, 1); input(0x246, 0); handle_spotify_gesture(0, 2);
+    check(passed_to_alice() && media_button_activity_ms == 0,
+          "Yandex mode leaves touch and gesture to Alice even when a local Spotify cast is playing");
 
     // Switching to remote mode while inactive does not call deactivate
     reset_media();
@@ -725,8 +735,38 @@ int main(void) {
 
     clear_calls(); playback_status = 0; mock_now += 1000;
     input(164, 1); input(164, 0);
-    check(command_calls == 1 && !strcmp(command, "toggle-remote") && spotify_is_active == 0,
-          "hardware tap when stopped in remote mode dispatches toggle-remote");
+    check(command_calls == 1 && !strcmp(command, "play-remote") && spotify_is_active == 0,
+          "hardware tap when stopped in remote mode dispatches play-remote");
+    reset_media(); voice_mode = VOICE_MODE_REMOTE; playback_status = 1;
+    handle_spotify_gesture(0, 2);
+    check(command_calls == 1 && !strcmp(command, "pause") && spotify_is_active == 0,
+          "remote touch pauses the playing desktop without claiming the speaker");
+
+    const char *shuffle_on[] = {"перемешай треки", "включи перемешивание", "играй вперемешку",
+                                "алиса, играй в случайном порядке, пожалуйста!"};
+    const char *shuffle_off[] = {"выключи перемешивание", "играй по порядку", "играй без перемешивания",
+                                 "отключи shuffle", "не перемешивай"};
+    const int shuffle_modes[] = {VOICE_MODE_SPOTIFY, VOICE_MODE_REMOTE, VOICE_MODE_YANDEX};
+    for (unsigned mode = 0; mode < sizeof(shuffle_modes) / sizeof(shuffle_modes[0]); mode++) {
+        for (unsigned i = 0; i < sizeof(shuffle_on) / sizeof(shuffle_on[0]); i++) {
+            reset_media(); voice_mode = shuffle_modes[mode]; voice(shuffle_on[i]);
+            check(mode == 2 ? passed_to_alice() : command_calls == 1 && !strcmp(command, "shuffle") &&
+                  !strcmp(command_arg, "on") && search_calls == 0 && resume_calls == 0, shuffle_on[i]);
+        }
+        for (unsigned i = 0; i < sizeof(shuffle_off) / sizeof(shuffle_off[0]); i++) {
+            reset_media(); voice_mode = shuffle_modes[mode]; voice(shuffle_off[i]);
+            check(mode == 2 ? passed_to_alice() : command_calls == 1 && !strcmp(command, "shuffle") &&
+                  !strcmp(command_arg, "off") && search_calls == 0 && resume_calls == 0, shuffle_off[i]);
+        }
+    }
+    const char *new_searches[] = {"запусти плейлист с первого трека", "включи любимые треки с начала",
+        "включи радар новинок", "включи новые треки", "включи новые релизы", "включи дейлист",
+        "включи открытия недели", "включи диджея", "включи песню Играй по порядку"};
+    for (unsigned i = 0; i < sizeof(new_searches) / sizeof(new_searches[0]); i++) {
+        reset_media(); voice(new_searches[i]);
+        check(search_calls == 1 && command_calls == 0 && resume_calls == 0, new_searches[i]);
+    }
+    reset_media(); voice_mode = VOICE_MODE_REMOTE;
 
     const char *claim_phrases[] = {"играй здесь", "переключи на колонку", "перенеси музыку сюда"};
     for (unsigned i = 0; i < sizeof(claim_phrases) / sizeof(claim_phrases[0]); i++) {

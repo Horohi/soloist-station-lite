@@ -335,6 +335,35 @@ static unsigned long trim_voice_span_end(const char *s, unsigned long len) {
     return len;
 }
 
+static const char *voice_shuffle_setting(const char *text) {
+    static const char *const enabled[] = {
+        "перемешай", "перемешай треки", "перемешай плейлист",
+        "включи перемешивание", "включи шаффл", "включи shuffle",
+        "случайный порядок", "играй в случайном порядке", "включи случайный порядок",
+        "играй вперемешку", "включи вперемешку", "играй вразнобой"
+    };
+    static const char *const disabled[] = {
+        "по порядку", "играй по порядку", "включи по порядку", "играй треки по порядку",
+        "играй без перемешивания", "без перемешивания", "не перемешивай",
+        "выключи перемешивание", "отключи перемешивание", "убери перемешивание",
+        "выключи шаффл", "отключи шаффл", "выключи shuffle", "отключи shuffle"
+    };
+    text = skip_voice_fillers(text);
+    unsigned long len = trim_voice_span_end(text, str_len(text));
+    const char *polite = " пожалуйста";
+    unsigned long polite_len = str_len(polite);
+    if (len > polite_len && mem_equal(text + len - polite_len, polite, polite_len)) {
+        len = trim_voice_span_end(text, len - polite_len);
+    }
+    for (unsigned long i = 0; i < sizeof(enabled) / sizeof(enabled[0]); i++) {
+        if (len == str_len(enabled[i]) && mem_equal(text, enabled[i], len)) return "on";
+    }
+    for (unsigned long i = 0; i < sizeof(disabled) / sizeof(disabled[0]); i++) {
+        if (len == str_len(disabled[i]) && mem_equal(text, disabled[i], len)) return "off";
+    }
+    return 0;
+}
+
 /* Standalone smart-home lighting color/mode requests (e.g. "включи красный",
  * "поставь фиолетовый в спальне", "включи в спальне зелёный", "включи ночной режим")
  * stay with Alice, while track titles containing color adjectives (e.g.

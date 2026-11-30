@@ -39,7 +39,7 @@ case "$*" in
     *' play spotify:user:'*)
         [ "$LIBRARY_MODE" != rejected ] || exit 3;;
     *' now --json')
-        printf '%s\n' '{"status":"playing","item":{"uri":"spotify:track:1111111111111111111111"},"context":{"uri":"spotify:user:account_123:collection"}}';;
+        printf '%s\n' '{"status":"playing","item":{"uri":"spotify:track:1111111111111111111111"},"context":{"uri":"spotify:user:account_123:collection"},"options":{"shuffle":false}}';;
 esac
 EOF
 chmod +x "$app/bin/curl" "$app/bin/soloist"
@@ -63,6 +63,18 @@ EOF
     sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки'
     diff -u "$tmp/expected" "$CONTROLS"
     echo "$mode: native collection verified"
+
+    : > "$CONTROLS"
+    cp "$tmp/activation" "$tmp/expected"
+    cat >> "$tmp/expected" <<'EOF'
+ctl -w 127.0.0.1:9090 shuffle off
+ctl -w 127.0.0.1:9090 now --json
+ctl -w 127.0.0.1:9090 play spotify:user:account_123:collection
+ctl -w 127.0.0.1:9090 now --json
+EOF
+    sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки с первого трека'
+    diff -u "$tmp/expected" "$CONTROLS"
+    echo "$mode: start at first track preserves the Liked Songs context"
 
     LIBRARY_MODE=unavailable
     : > "$CONTROLS"

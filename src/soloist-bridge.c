@@ -548,7 +548,6 @@ static void run_soloist_cmd(const char *cmd) {
     run_controller(cmd, 0);
 }
 static void run_soloist_cmd2(const char *cmd, const char *arg) { run_controller(cmd, arg); }
-static void run_toggle(void) { run_controller("toggle", 0); }
 static void run_search_and_play(const char *query) { run_controller("search", query); }
 
 #ifndef LED_FX_NONE
@@ -958,6 +957,7 @@ static void route_yandex_music_request(int quasar_fd) {
         return;
     }
     log_msg("[bridge] Yandex Music/Radio preference requested, leaving to native Alice\n");
+    media_button_activity_ms = 0;
     yield_to_native_media(now_ms());
 }
 
@@ -1097,6 +1097,17 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
     if (is_explicit_yandex_music_request(lower_buf) ||
         (!yandex_music_disabled && is_yandex_music_preference(lower_buf))) {
         route_yandex_music_request(quasar_fd);
+        return;
+    }
+
+    const char *shuffle_setting = voice_shuffle_setting(lower_buf);
+    if (shuffle_setting) {
+        // During a native handoff Alice still owns ordinary media commands.
+        if (yandex_music_active) return;
+        log_msg(str_equal(shuffle_setting, "on") ? "[bridge] Action: SHUFFLE ON\n"
+                                                  : "[bridge] Action: SHUFFLE OFF\n");
+        trigger_alice_suppression(quasar_fd, 2500);
+        run_soloist_cmd2("shuffle", shuffle_setting);
         return;
     }
 
@@ -1254,25 +1265,6 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
                 if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
                 led_fx_trigger(LED_FX_PREV);
                 run_soloist_cmd("prev");
-                return;
-            }
-
-            // Check SHUFFLE keywords (Instant Action)
-            if (str_contains(lower_buf, "перемешай") ||
-                str_contains(lower_buf, "случайный порядок") ||
-                str_contains(lower_buf, "случайном порядке") ||
-                str_contains(lower_buf, "включи перемешивание")) {
-                log_msg("[bridge] Action: SHUFFLE ON\n");
-                trigger_alice_suppression(quasar_fd, 2500);
-                run_soloist_cmd2("shuffle", "on");
-                return;
-            }
-            if (str_contains(lower_buf, "по порядку") ||
-                str_contains(lower_buf, "выключи перемешивание") ||
-                str_contains(lower_buf, "отключи перемешивание")) {
-                log_msg("[bridge] Action: SHUFFLE OFF\n");
-                trigger_alice_suppression(quasar_fd, 2500);
-                run_soloist_cmd2("shuffle", "off");
                 return;
             }
 
@@ -1683,8 +1675,42 @@ static void check_mode_request(int quasar_fd) {
 }
 
 static int spotify_handles_media_buttons(void) {
-    if (voice_mode == VOICE_MODE_YANDEX) return spotify_device_is_active;
-    return !yandex_music_active || yandex_music_disabled;
+    return voice_mode == VOICE_MODE_SPOTIFY || voice_mode == VOICE_MODE_REMOTE;
+}
+
+static void handle_spotify_gesture(int quasar_fd, uint64_t method) {
+    if (!spotify_handles_media_buttons()) return;
+    if (method != 0 && method != 1 && method != 2 && method != 6 && method != 7) return;
+
+    int remote = voice_mode == VOICE_MODE_REMOTE;
+    int playing_here = spotify_device_is_active && !yandex_music_active;
+    int playing = (playback_status == 1 || playback_status == 3) && (remote || playing_here);
+    media_button_activity_ms = now_ms();
+    trigger_alice_suppression(quasar_fd, 4000);
+    if (yandex_music_active) {
+        yandex_music_active = 0;
+        yandex_music_handoff_ms = 0;
+        native_media_started = 0;
+    }
+
+    if (method == 6 || method == 7) {
+        led_fx_trigger(method == 6 ? LED_FX_NEXT : LED_FX_PREV);
+        if (remote || playing_here) run_soloist_cmd(method == 6 ? "next" : "prev");
+    } else if (method == 1 || (method == 2 && playing)) {
+        if (!remote && !playing_here) return;
+        spotify_is_active = 0;
+        led_fx_clear();
+        run_soloist_cmd("pause");
+    } else {
+        led_fx_trigger(LED_FX_PLAY);
+        if (remote) {
+            run_soloist_cmd("play-remote");
+        } else if (playback_status == 2) {
+            run_soloist_cmd("play");
+        } else {
+            run_search_and_play("включи музыку");
+        }
+    }
 }
 
 static void handle_native_media_state(int media_state, int quasar_fd, int64_t now) {
@@ -2179,29 +2205,11 @@ void _start(void) {
                                                     // Double tap -> NEXT TRACK!
                                                     log_msg("[bridge] Double-tap detected -> NEXT TRACK\n");
                                                     last_touch_release_time = 0;
-                                                    trigger_alice_suppression(quasar_fd, 3000);
-                                                    led_fx_trigger(LED_FX_NEXT);
-                                                    run_soloist_cmd("next");
+                                                    handle_spotify_gesture(quasar_fd, 6);
                                                 } else {
                                                     last_touch_release_time = now_tap;
                                                     log_msg("[bridge] Button / Touch TAP detected -> TOGGLE PLAY/PAUSE\n");
-                                                    trigger_alice_suppression(quasar_fd, 4000);
-                                                    if (playback_status == 1) {
-                                                        log_msg("[bridge] Instant action: PAUSE\n");
-                                                        spotify_is_active = 0;
-                                                        led_fx_clear();
-                                                        run_soloist_cmd("pause");
-                                                    } else if (playback_status == 2) {
-                                                        log_msg("[bridge] Instant action: PLAY\n");
-                                                        led_fx_trigger(LED_FX_PLAY);
-                                                        run_soloist_cmd(voice_mode == VOICE_MODE_REMOTE ? "play-remote" : "play");
-                                                    } else {
-                                                        if (voice_mode == VOICE_MODE_REMOTE) {
-                                                            run_controller("toggle-remote", 0);
-                                                        } else {
-                                                            run_toggle();
-                                                        }
-                                                    }
+                                                    handle_spotify_gesture(quasar_fd, 2);
                                                 }
                                             } else {
                                                 log_msg("[bridge] Button / Touch HOLD -> ALICE TRIGGER\n");
@@ -2397,21 +2405,7 @@ void _start(void) {
                                             if (spotify_handles_media_buttons() && !touch_is_down &&
                                                 (media_button_activity_ms == 0 ||
                                                  now_ms() - media_button_activity_ms >= 380)) {
-                                                if (m_id == 0) { // PLAY
-                                                    handle_voice_recognition(quasar_fd, "играй", 10);
-                                                } else if (m_id == 1) { // PAUSE
-                                                    handle_voice_recognition(quasar_fd, "пауза", 10);
-                                                } else if (m_id == 2) { // TOGGLE_PLAY_PAUSE
-                                                    if (playback_status == 1) {
-                                                        handle_voice_recognition(quasar_fd, "пауза", 10);
-                                                    } else {
-                                                        handle_voice_recognition(quasar_fd, "играй", 10);
-                                                    }
-                                                } else if (m_id == 6) { // NEXT
-                                                    handle_voice_recognition(quasar_fd, "дальше", 12);
-                                                } else if (m_id == 7) { // PREV
-                                                    handle_voice_recognition(quasar_fd, "назад", 10);
-                                                }
+                                                handle_spotify_gesture(quasar_fd, m_id);
                                             }
                                         }
                                     }

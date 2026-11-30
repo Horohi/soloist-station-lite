@@ -87,10 +87,8 @@ dispatch_play_fx() {
     _rc=0
     if [ "$QUEUE" = 1 ]; then
         request_dispatch add-to-queue "$@" || _rc=$?
-    elif [ "$REMOTE" = 1 ]; then
-        request_dispatch play-remote "$@" || _rc=$?
     else
-        request_dispatch play "$@" || _rc=$?
+        request_play_context "$START_FIRST" "$REMOTE" "$@" || _rc=$?
     fi
     if [ "$_rc" -eq 0 ]; then
         signal_led_fx play
@@ -100,7 +98,9 @@ dispatch_play_fx() {
                 signal_error_tts nodev
             fi
         else
-            check_auth_error_tts || true
+            if ! check_auth_error_tts && { [ "$START_FIRST" = 1 ] || [ -n "${PLAYLIST_SHORTCUT:-}" ]; }; then
+                signal_error_tts playerr
+            fi
         fi
         signal_led_fx err
     fi
@@ -151,9 +151,15 @@ valid_id() {
 }
 
 RADIO=0
+START_FIRST=0
+PLAYLIST_SHORTCUT=
 if [ "$QUEUE" = 0 ]; then
-case "$TERM" in
+FIRST_TERM=$(printf '%s\n' "$TERM" |
+    sed -E 's/[[:space:]]+(с первого трека|с первой песни|с самого начала|с начала|сначала)[.!?]*$//')
+PLAYLIST_TERM=${FIRST_TERM#плейлист }
+case "$PLAYLIST_TERM" in
     'любимые треки'|'мои любимые треки'|'понравившиеся треки'|'мне нравится'|'избранное'|'мое избранное'|'моё избранное'|'избранные треки')
+        [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
         if [ -f "$API_CONF" ]; then
             . "$API_CONF" 2>/dev/null || true
         fi
@@ -161,7 +167,7 @@ case "$TERM" in
             1|on|yes|true)
                 exec env SOLOIST_BASE_DIR="$BASE_DIR" SOLOIST_CONF_DIR="$YAM_CONF_DIR" \
                     SOLOIST_DATA_ROOT="$YAM_DATA_ROOT" \
-                    sh "$BASE_DIR/scripts/spotify-library.sh" play-liked "$GENERATION" "$REMOTE";;
+                    sh "$BASE_DIR/scripts/spotify-library.sh" play-liked "$GENERATION" "$REMOTE" "$START_FIRST";;
         esac
         FAVORITES="$YAM_DATA_ROOT/favorites.uri"
         [ -f "$FAVORITES" ] || FAVORITES="$BASE_DIR/data/favorites.uri"
@@ -177,6 +183,10 @@ case "$TERM" in
                 case "$collection_user" in
                     ''|*[!A-Za-z0-9._-]*) personal_error 'Invalid Liked Songs URI';;
                 esac
+                if [ "$START_FIRST" = 1 ]; then
+                    dispatch_play_fx "$URI"
+                    exit $?
+                fi
                 NOW_STATE=$(request_cli now --json) || personal_error 'Could not read the current Spotify context'
                 if ! printf '%s\n' "$NOW_STATE" |
                     LC_ALL=C awk -v collection="$URI" -f "$BASE_DIR/scripts/spotify-search.awk"; then
@@ -188,6 +198,56 @@ case "$TERM" in
         esac
         dispatch_play_fx "$URI"
         exit $?;;
+    'радар новинок'|'мой радар новинок'|'радар новых релизов'|'новые треки'|'новые песни'|'новые релизы'|'свежие релизы'|'новинки'|'release radar'|'релиз радар')
+        PLAYLIST_SHORTCUT=release-radar
+        URI=spotify:playlist-format:release-radar;;
+    'открытия недели'|'открытие недели'|'мои открытия недели'|'еженедельные открытия'|'discover weekly'|'дискавер викли'|'дискавер уикли')
+        PLAYLIST_SHORTCUT=discover-weekly
+        URI=spotify:playlist-format:discover-weekly;;
+    daylist|'дейлист'|'дэйлист'|'дей лист'|'дневной плейлист'|'мой дейлист')
+        PLAYLIST_SHORTCUT=daylist
+        URI=spotify:playlist:37i9dQZF1EP6YuccBxUcC1;;
+    dj|'диджей'|'диджея'|'ди джей'|'ди джея'|'spotify dj'|'спотифай диджей'|'диджей спотифай'|'диджея спотифай'|'моего диджея')
+        PLAYLIST_SHORTCUT=dj
+        URI=spotify:playlist:37i9dQZF1EYkqdzj48dyYq;;
+esac
+if [ -n "${PLAYLIST_SHORTCUT:-}" ]; then
+    [ ! -f "$CENSOR_FILE" ] || personal_error 'Cannot filter explicit tracks in a playlist context'
+    PLAYLIST_OVERRIDE="$YAM_CONF_DIR/$PLAYLIST_SHORTCUT.uri"
+    if [ -f "$PLAYLIST_OVERRIDE" ]; then
+        [ "$(wc -c < "$PLAYLIST_OVERRIDE")" -le 512 ] || personal_error 'Invalid personal playlist link'
+        URI=$(squeeze < "$PLAYLIST_OVERRIDE") || personal_error 'Could not read personal playlist link'
+        case "$URI" in
+            https://open.spotify.com/playlist/*)
+                URI=${URI#https://open.spotify.com/playlist/}
+                URI=spotify:playlist:${URI%%[?#]*};;
+        esac
+        case "$URI" in
+            spotify:playlist:*) valid_id "${URI#spotify:playlist:}" || personal_error 'Invalid personal playlist link';;
+            *) personal_error 'Invalid personal playlist link';;
+        esac
+    fi
+    [ "$FIRST_TERM" = "$TERM" ] || START_FIRST=1
+    dispatch_play_fx "$URI"
+    exit $?
+fi
+
+if [ "$FIRST_TERM" != "$TERM" ]; then
+    case "$FIRST_TERM" in
+        'плейлист')
+            [ ! -f "$CENSOR_FILE" ] || personal_error 'Cannot filter explicit tracks in a playlist context'
+            START_FIRST=1
+            NOW_STATE=$(request_cli now --json) || personal_error 'Could not read the current Spotify context'
+            URI=$(printf '%s\n' "$NOW_STATE" |
+                SOLOIST_PLAYLIST_CONTEXT=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk") ||
+                { signal_error_tts noplaylist; personal_error 'No current Spotify playlist context'; }
+            dispatch_play_fx "$URI"
+            exit $?;;
+        'плейлист '*) START_FIRST=1; TERM="$FIRST_TERM";;
+    esac
+fi
+
+case "$TERM" in
     'волну'|'радио'|'волну по этому треку'|'волну по текущему треку'|'радио по этому треку'|'радио по текущему треку')
         NOW_STATE=$(request_cli now --json) || { request_report radio now "$?"; signal_led_fx err; exit 1; }
         # shortcut: Soloist emits item.uri first; recheck this shape when upgrading its CLI.
@@ -280,16 +340,6 @@ if [ -f "$CENSOR_FILE" ]; then
     case "$TYPE" in
         playlist) personal_error 'Cannot filter explicit tracks in a playlist context' ;;
         album|artist) personal_error 'Cannot filter explicit tracks in an album or artist context' ;;
-    esac
-fi
-
-# Spotify's personalized daylist uses a stable Connect URI. Public catalog
-# search can return user-made playlists named daylist instead.
-if [ "$TYPE" = playlist ]; then
-    case "$TERM" in
-        daylist|'дейлист'|'дэйлист')
-            dispatch_play_fx spotify:playlist:37i9dQZF1EP6YuccBxUcC1
-            exit $?;;
     esac
 fi
 

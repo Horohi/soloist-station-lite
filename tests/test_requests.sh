@@ -21,6 +21,11 @@ case "$*" in
         [ ! -f "$TEST/now-failed" ] || exit 19
         [ ! -f "$TEST/now-delay" ] || { touch "$TEST/started"; while [ ! -f "$TEST/release" ]; do sleep 0.05; done; }
         cat "$TEST/now_state";;
+    *' shuffle off')
+        [ ! -f "$TEST/shuffle-failed" ] || exit 20
+        if [ -f "$TEST/confirm-shuffle" ]; then
+            cat "$TEST/confirm-shuffle" > "$TEST/now_state"
+        fi;;
     *' prev')
         if [ -f "$TEST/prev-mode" ]; then
             _pm=$(cat "$TEST/prev-mode")
@@ -241,6 +246,62 @@ reset
 sh "$SEARCH" 'включи плейлист daylist' || true
 label='daylist starts the personalized Spotify context without a catalog search'
 check sh -c 'grep -q "play spotify:playlist:37i9dQZF1EP6YuccBxUcC1$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
+
+for shortcut in 'радар новинок' 'новые треки' 'новые релизы' 'открытия недели' 'дейлист' 'диджея'; do
+    reset
+    case "$shortcut" in
+        'радар новинок'|'новые треки'|'новые релизы') uri=spotify:playlist-format:release-radar;;
+        'открытия недели') uri=spotify:playlist-format:discover-weekly;;
+        'дейлист') uri=spotify:playlist:37i9dQZF1EP6YuccBxUcC1;;
+        'диджея') uri=spotify:playlist:37i9dQZF1EYkqdzj48dyYq;;
+    esac
+    sh "$SEARCH" --remote "включи $shortcut"
+    label="$shortcut selects its Spotify Connect shortcut on the remote device"
+    check sh -c '[ "$(cat "$TEST/controls")" = "ctl -w 127.0.0.1:9090 play $1" ] && [ ! -s "$TEST/calls" ]' sh "$uri"
+done
+
+reset
+echo 'https://open.spotify.com/playlist/BBBBBBBBBBBBBBBBBBBBBB?si=example' > "$TEST/app/release-radar.uri"
+sh "$SEARCH" --remote 'включи радар новинок'
+label='the account-specific link overrides Release Radar without catalog search'
+check test "$(cat "$TEST/controls")" = 'ctl -w 127.0.0.1:9090 play spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB'
+rm "$TEST/app/release-radar.uri"
+
+reset
+echo catalog > "$TEST/mode"
+printf '%s\n' '{"playlists":{"items":[{"name":"Вечерний джаз","uri":"spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA"}]}}' > "$TEST/catalog.json"
+printf '%s\n' '{"options":{"shuffle":true}}' > "$TEST/now_state"
+printf '%s\n' '{"options":{"shuffle":false}}' > "$TEST/confirm-shuffle"
+sh "$SEARCH" 'запусти плейлист вечерний джаз с первого трека'
+label='named playlist starts only after shuffle is disabled and targets the speaker'
+check test "$(sed 's/^ctl -w 127.0.0.1:9090 //' "$TEST/controls")" = "activate
+shuffle off
+now --json
+play spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA"
+
+reset
+printf '%s\n' '{"context":{"uri":"spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB"},"options":{"shuffle":true}}' > "$TEST/now_state"
+sh "$SEARCH" --remote 'запусти плейлист с первого трека'
+label='play from first restarts the current remote playlist without activating the speaker'
+check test "$(sed 's/^ctl -w 127.0.0.1:9090 //' "$TEST/controls")" = "now --json
+shuffle off
+now --json
+play spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB"
+
+reset
+touch "$TEST/shuffle-failed"
+if sh "$SEARCH" --remote 'включи дейлист с первого трека'; then exit 1; fi
+label='a failed shuffle command never starts a random track'
+check sh -c 'grep -q " shuffle off$" "$TEST/controls" &&
+    ! grep -q " play " "$TEST/controls" &&
+    grep -q "^\[control\] action=play-first-remote stage=shuffle status=20$" "$TEST/app/data/requests/control.log"'
+rm "$TEST/shuffle-failed" "$TEST/confirm-shuffle"
+
+reset
+printf '%s\n' '{"options":{"shuffle":true}}' > "$TEST/now_state"
+if sh "$SEARCH" --remote 'включи дейлист с первого трека'; then exit 1; fi
+label='playback is skipped while Spotify still reports that shuffle is on'
+check sh -c 'grep -q " now --json$" "$TEST/controls" && ! grep -q " play " "$TEST/controls"'
 
 reset
 touch "$TEST/app/data/censorship"

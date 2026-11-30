@@ -102,6 +102,7 @@ static int64_t yandex_music_handoff_ms = 0;
 #define AUDIO_OWNER_QUASAR 0
 static void set_speaker_audio_owner(int);
 static int g_resume_spotify_after_tts, yandex_music_disabled, g_audio_owner_supported, g_speaker_audio_owner;
+static int64_t media_button_activity_ms;
 static int sys_rename(const char *a,const char *b) {{ return rename(a,b); }}
 static int voice_mode = VOICE_MODE_SPOTIFY;
 static void persist_voice_mode(int mode) {{ (void)mode; }}

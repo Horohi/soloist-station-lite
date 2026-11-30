@@ -39,6 +39,7 @@ static int spotify_is_active = 0;
 static int spotify_device_is_active = 0;
 static int yandex_music_active = 0;
 static int64_t yandex_music_handoff_ms = 0;
+static int64_t media_button_activity_ms = 0;
 #define VOICE_MODE_SPOTIFY 0
 #define VOICE_MODE_YANDEX  1
 #define VOICE_MODE_REMOTE  2
