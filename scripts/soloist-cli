@@ -33,6 +33,11 @@ else
     elif [ -d "${YAM_ROOT:-/data/yam}/share/horohi.soloist/bin" ]; then
         INSTALL_DIR="${YAM_ROOT:-/data/yam}/share/horohi.soloist"
         IS_YAM=1
+    elif [ "${1:-}" = uninstall ] &&
+        { [ "$_cli_parent" = /data/yam ] || [ "$_cli_parent" = /bkupgrade/data/yam ]; }; then
+        YAM_ROOT="$_cli_parent"
+        INSTALL_DIR="$YAM_ROOT/share/horohi.soloist"
+        IS_YAM=1
     else
         INSTALL_DIR="/data/opt/soloist"
     fi
@@ -795,8 +800,24 @@ uninstall_remove_hooks() (
     done
 )
 
+uninstall_remove_cli() {
+    local link="$1" target
+    if [ -L "$link" ]; then
+        target=$(readlink "$link") || return 1
+        case "$target" in
+            /data/opt/soloist/bin/soloist-cli|../soloist/bin/soloist-cli|\
+            /data/yam/bin/soloist|/bkupgrade/data/yam/bin/soloist|*/share/horohi.soloist/scripts/soloist-cli|\
+            */pkgs/horohi/soloist/*/bin/soloist|*/pkgs/horohi/soloist/*/bin/soloist-postinstall)
+                rm -f -- "$link" ;;
+        esac
+    elif [ -f "$link" ] &&
+        grep -Fq -e 'Soloist Management CLI for Yandex Station' -e 'Spotify Soloist CLI' "$link"; then
+        rm -f -- "$link"
+    fi
+}
+
 uninstall_remove_standalone() {
-    local purge="$1" dir="/data/opt/soloist" link
+    local purge="$1" dir="/data/opt/soloist"
     if [ "$purge" = yes ]; then
         rm -rf "$dir" || return 1
     else
@@ -806,55 +827,91 @@ uninstall_remove_standalone() {
         rm -f "$dir/stop.sh" "$dir/status.sh" "$dir/uninstall.sh" "$dir/toggle.sh" \
             "$dir/search_and_play.sh" "$dir/install.sh" "$dir/version" || return 1
     fi
-    for link in /data/opt/bin/soloist /data/opt/bin/soloistctl; do
-        if [ "$(readlink "$link" 2>/dev/null)" = "$dir/bin/soloist-cli" ]; then
-            rm -f "$link" || return 1
+}
+
+uninstall_yam() {
+    local root="$1" platform="$2" yam_bin profiles yam_real candidate
+    shift 2
+    yam_bin=$(command -v yam 2>/dev/null || true)
+    if [ -z "$yam_bin" ]; then
+        for candidate in "$root/bin/yam-run" "$root/bin/yam" \
+            /data/yam/bin/yam-run /data/yam/bin/yam /bkupgrade/data/yam/bin/yam-run /bkupgrade/data/yam/bin/yam; do
+            if [ -x "$candidate" ]; then yam_bin="$candidate"; break; fi
+        done
+    fi
+    if [ -z "$yam_bin" ]; then
+        printf 'Не удалось найти команду yam.\n' >&2
+        return 1
+    fi
+    profiles=${YAM_PROFILES:-}
+    if [ -z "$profiles" ]; then
+        yam_real=$(readlink -f "$yam_bin" 2>/dev/null || printf '%s\n' "$root/bin/yam")
+        for candidate in "$root/platforms" "${yam_real%/*}/../platforms" \
+            /bkupgrade/data/yam/platforms /data/yam/platforms ./platforms; do
+            if [ -r "$candidate/$platform.yaml" ]; then profiles="$candidate"; break; fi
+        done
+    fi
+    if [ -z "$profiles" ] || [ ! -r "$profiles/$platform.yaml" ]; then
+        printf 'Не найден профиль %s.yaml. Укажите каталог через YAM_PROFILES.\n' "$platform" >&2
+        return 1
+    fi
+    "$yam_bin" --platform "$platform" --profiles "$profiles" --root "$root" "$@"
+}
+
+uninstall_remove_yam_packages() {
+    local root platform="" packages
+    for root do
+        # Do not open a database for a directory containing only unregistered remnants.
+        [ -f "$root/db/state.sqlite3" ] || continue
+        if [ "$root" != "${YAM_ROOT:-}" ] &&
+            [ ! -d "$root/pkgs/horohi/soloist" ] && [ ! -e "$root/share/horohi.soloist" ] &&
+            [ ! -L "$root/share/horohi.soloist" ] && [ ! -e "$root/bin/soloist" ] &&
+            [ ! -L "$root/bin/soloist" ] && [ ! -e "$root/etc/horohi.soloist" ] &&
+            [ ! -e "$root/var/horohi.soloist" ]; then
+            continue
+        fi
+        if [ -z "$platform" ]; then platform=$(cmd_platform) || return 1; fi
+        packages=$(uninstall_yam "$root" "$platform" list) || return 1
+        if printf '%s\n' "$packages" | awk '$1 == "horohi/soloist" {found=1} END {exit !found}'; then
+            printf 'Удаление horohi/soloist через YAM (%s, %s).\n' "$root" "$platform"
+            uninstall_yam "$root" "$platform" remove horohi/soloist || return 1
+        elif [ -f "$root/db/transaction.json" ]; then
+            printf 'В %s есть незавершённая транзакция YAM. Сначала выполните yam repair для этого корня.\n' "$root" >&2
+            return 1
         fi
     done
-    rm -rf /tmp/soloist_cache
 }
 
 cmd_uninstall() {
-    local answer purge yam_bin profiles platform yam_real candidate legacy=no result=0
+    local answer purge root alternate="" system=no legacy=no result=0
     if [ "$#" -ne 0 ] || [ "$(id -u)" -ne 0 ]; then
         printf 'Запустите soloist uninstall без аргументов от root на колонке.\n' >&2
         return 1
     fi
 
     if [ "$IS_YAM" = 1 ]; then
-        platform=$(cmd_platform) || return 1
-        yam_bin=$(command -v yam 2>/dev/null || true)
-        if [ -z "$yam_bin" ]; then
-            for candidate in "$YAM_ROOT/bin/yam-run" "$YAM_ROOT/bin/yam"; do
-                if [ -x "$candidate" ]; then yam_bin="$candidate"; break; fi
-            done
-        fi
-        if [ -z "$yam_bin" ]; then
-            printf 'Не удалось найти команду yam.\n' >&2
-            return 1
-        fi
-        profiles=${YAM_PROFILES:-}
-        if [ -z "$profiles" ]; then
-            yam_real=$(readlink -f "$yam_bin" 2>/dev/null || printf '%s\n' "$YAM_ROOT/bin/yam")
-            for candidate in "$YAM_ROOT/platforms" "${yam_real%/*}/../platforms" \
-                /bkupgrade/data/yam/platforms ./platforms; do
-                if [ -r "$candidate/$platform.yaml" ]; then profiles="$candidate"; break; fi
-            done
-        fi
-        if [ -z "$profiles" ] || [ ! -r "$profiles/$platform.yaml" ]; then
-            printf 'Не найден профиль %s.yaml. Укажите каталог через YAM_PROFILES.\n' "$platform" >&2
-            return 1
-        fi
-        printf 'Пакет horohi/soloist, профиль YAM %s (%s).\n' "$platform" "$profiles"
-        if [ "$YAM_ROOT" = /data/yam ] && [ -f /data/opt/soloist/start.sh ]; then
-            legacy=yes
-            printf 'Также найдена прежняя Standalone-установка.\n'
+        set -- "$YAM_ROOT"
+        case "$YAM_ROOT" in
+            /data/yam) system=yes; alternate=/bkupgrade/data/yam ;;
+            /bkupgrade/data/yam) system=yes; alternate=/data/yam ;;
+        esac
+        if [ -n "$alternate" ] && ! [ "$alternate" -ef "$YAM_ROOT" ]; then
+            # Keep the current CLI installed if the other root fails removal.
+            set -- "$alternate" "$@"
         fi
     elif [ "$INSTALL_DIR" = /data/opt/soloist ] && [ -x "$INSTALL_DIR/stop.sh" ]; then
-        legacy=yes
+        system=yes
+        set -- /data/yam
+        if ! [ /data/yam -ef /bkupgrade/data/yam ]; then
+            set -- "$@" /bkupgrade/data/yam
+        fi
     else
         printf 'Не найдена установленная копия Soloist.\n' >&2
         return 1
+    fi
+    if [ "$system" = yes ] && [ -d /data/opt/soloist ]; then
+        legacy=yes
+        [ "$IS_YAM" = 0 ] || printf 'Также найдена прежняя Standalone-установка.\n'
     fi
 
     printf 'Удалить Soloist? [д/Н] '
@@ -873,39 +930,64 @@ cmd_uninstall() {
         esac
     done
 
-    cmd_stop
+    if [ "$IS_YAM" = 1 ] && [ ! -f "$INSTALL_DIR/scripts/yam-init.sh" ]; then
+        if [ -f "$INSTALL_DIR/scripts/stop.sh" ]; then
+            YAM_ROOT="$YAM_ROOT" YAM_VAR="$_var_base" sh "$INSTALL_DIR/scripts/stop.sh"
+        fi
+    else
+        cmd_stop
+    fi
+    if [ "$system" = yes ]; then
+        if [ "$IS_YAM" = 1 ] && [ -x /data/opt/soloist/stop.sh ]; then
+            /data/opt/soloist/stop.sh || return 1
+        fi
+        for root do
+            if { [ "$IS_YAM" = 0 ] || [ "$root" != "${YAM_ROOT:-}" ]; } &&
+                [ -f "$root/share/horohi.soloist/scripts/stop.sh" ]; then
+                YAM_ROOT="$root" YAM_VAR="$root/var" sh "$root/share/horohi.soloist/scripts/stop.sh" || return 1
+            fi
+        done
+    fi
     uninstall_check_processes || return 1
 
     # The network helper is part of the package, so restore hosts before removing it.
-    if [ "$IS_YAM" = 0 ] || [ "$YAM_ROOT" = /data/yam ]; then
+    if [ "$system" = yes ]; then
         if [ -f "$INSTALL_DIR/scripts/spotify-network.sh" ]; then
             SOLOIST_NET_BASE="$INSTALL_DIR" SOLOIST_NET_STATE="$DATA_ROOT" \
                 sh "$INSTALL_DIR/scripts/spotify-network.sh" off || return 1
         fi
     fi
-    if [ "$IS_YAM" = 1 ] && [ "$YAM_ROOT" = /data/yam ]; then
-        uninstall_remove_hooks /etc/init.d/S98soloist || return 1
+    if ! uninstall_remove_yam_packages "$@"; then
+        printf 'Не удалось завершить удаление horohi/soloist через YAM.\n' >&2
+        uninstall_check_processes || true
+        return 1
     fi
-    if [ "$legacy" = yes ]; then
-        uninstall_remove_hooks /etc/init.d/S99spotify-connect /etc/init.d/S99spotify-soloist || return 1
+    if [ "$system" = yes ]; then
+        uninstall_remove_hooks /etc/init.d/S98soloist /etc/init.d/S99spotify-connect \
+            /etc/init.d/S99spotify-soloist || result=1
     fi
-    if [ "$IS_YAM" = 1 ]; then
-        if ! "$yam_bin" --platform "$platform" --profiles "$profiles" --root "$YAM_ROOT" remove horohi/soloist; then
-            printf 'YAM не смог удалить пакет horohi/soloist.\n' >&2
-            uninstall_check_processes || true
-            return 1
-        fi
+    for root do
+        uninstall_remove_cli "$root/bin/soloist" || result=1
+        uninstall_remove_cli "$root/bin/soloist-postinstall" || result=1
+        rm -rf -- "$root/pkgs/horohi/soloist" "$root/share/horohi.soloist" || result=1
         if [ "$purge" = yes ]; then
-            rm -rf -- "$CONF_DIR" "$DATA_ROOT" || result=1
+            rm -rf -- "$root/etc/horohi.soloist" "$root/var/horohi.soloist" || result=1
         fi
+    done
+    if [ "$IS_YAM" = 1 ]; then
+        [ "$purge" = no ] || rm -rf -- "$CONF_DIR" "$DATA_ROOT" || result=1
         rm -rf -- "${YAM_RUN:-/tmp/yam}/soloist_cache" || result=1
     fi
     if [ "$legacy" = yes ]; then
         uninstall_remove_standalone "$purge" || result=1
     fi
-    if [ "$legacy" = yes ] || [ "${YAM_ROOT:-}" = /data/yam ]; then
-        rm -f /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log \
-            /tmp/soloist-audio-owner.log /tmp/soloist-network.log || result=1
+    if [ "$system" = yes ]; then
+        for root in /data/opt/bin/soloist /data/opt/bin/soloistctl; do
+            uninstall_remove_cli "$root" || result=1
+        done
+        rm -rf -- /tmp/soloist_cache /tmp/yam/soloist_cache /tmp/soloist-audio-owner.lock || result=1
+        rm -f -- /tmp/soloist.log /tmp/soloist-*.log /tmp/soloist.audio-owner* \
+            /tmp/soloist.yield /tmp/soloist_duck || result=1
     fi
 
     uninstall_check_processes || result=1
@@ -915,6 +997,9 @@ cmd_uninstall() {
         printf 'Ключи и настройки сохранены в %s и %s.\n' "$CONF_DIR" "$DATA_ROOT"
         if [ "$IS_YAM" = 1 ] && [ "$legacy" = yes ]; then
             printf 'Настройки прежней установки сохранены в /data/opt/soloist.\n'
+        fi
+        if [ "$system" = yes ]; then
+            printf 'Существующие настройки в обоих стандартных корнях YAM также сохранены.\n'
         fi
     else
         printf 'Сохранённые ключи и настройки удалены.\n'
