@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tarfile
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "src/soloist-bridge.c").read_text()
@@ -46,6 +47,11 @@ static int sys_open(const char *p, int f, int m) { return open(p, f, m); }
 static long sys_read(int f, void *b, unsigned long n) { long r = read(f, b, n); return r < 0 ? -errno : r; }
 static long sys_write(int f, const void *b, unsigned long n) { return write(f, b, n); }
 static int sys_close(int f) { return close(f); }
+#define AUDIO_OWNER_QUASAR 0
+#define AUDIO_OWNER_SPOTIFY 1
+static void set_speaker_audio_owner(int owner) { (void)owner; }
+#define VOICE_MODE_SPOTIFY 0
+static int voice_mode, g_audio_owner_supported;
 static int sys_rename(const char *a, const char *b) { return rename(a, b); }
 static int sys_mkdir(const char *p, int m) { return mkdir(p, m); }
 static int sys_signal_default(int s) { return signal(s, SIG_DFL) == SIG_ERR ? -1 : 0; }
@@ -283,7 +289,9 @@ def test_soloist_setup():
             "Гостиная Станция",
             "cid_abc123",
             "sec_xyz789",
+            "1",
             "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=demo",
+            "n",
             "y",
             "",
         ])
@@ -300,7 +308,7 @@ def test_soloist_setup():
         assert cfg == 'API_KEY="spak_test123456"\nDEVICE_NAME="Гостиная Станция"\n', cfg
         assert ((yam_root / "etc/horohi.soloist/config.env").stat().st_mode & 0o777) == 0o600
         api_cfg = (yam_root / "etc/horohi.soloist/spotify_api.conf").read_text()
-        assert api_cfg == "SPOTIFY_CLIENT_ID='cid_abc123'\nSPOTIFY_CLIENT_SECRET='sec_xyz789'\n", api_cfg
+        assert api_cfg == "SPOTIFY_CLIENT_ID='cid_abc123'\nSPOTIFY_CLIENT_SECRET='sec_xyz789'\nSPOTIFY_OAUTH_ENABLED='off'\nDISABLE_YANDEX_MUSIC='off'\n", api_cfg
         assert ((yam_root / "etc/horohi.soloist/spotify_api.conf").stat().st_mode & 0o777) == 0o600
         assert (yam_root / "var/horohi.soloist/favorites.uri").read_text() == "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M\n"
         hosts_txt = hosts_file.read_text()
@@ -309,7 +317,7 @@ def test_soloist_setup():
         # 3. Re-run keeping existing secrets and the market, and disabling SNI proxy
         api_cfg += "SPOTIFY_MARKET='DE'\nVOICE_MODE='remote'\n"
         (yam_root / "etc/horohi.soloist/spotify_api.conf").write_text(api_cfg)
-        rerun_input = "\n".join(["", "", "", "", "n", ""])
+        rerun_input = "\n".join(["", "", "", "1", "", "n", "n", ""])
         subprocess.run(
             [str(yam_root / "bin/soloist"), "setup"],
             env=setup_env,
@@ -326,8 +334,8 @@ def test_soloist_setup():
         assert (hosts_file.stat().st_mode & 0o777) == 0o644
 
         # 4. Empty usernames are rejected and an account collection is saved intact.
-        favorites_input = "\n".join(["", "", "", "spotify:user::collection",
-                                      "spotify:user:account_123-example.4:collection", "n", ""])
+        favorites_input = "\n".join(["", "", "", "1", "spotify:user::collection",
+                                      "spotify:user:account_123-example.4:collection", "n", "n", ""])
         result = subprocess.run(
             [str(yam_root / "bin/soloist"), "setup"],
             env=setup_env,
@@ -337,7 +345,7 @@ def test_soloist_setup():
             timeout=5,
             check=True,
         )
-        assert "Не удалось распознать URI избранного" in result.stdout, result.stdout
+        assert "Вставьте ссылку или URI" in result.stdout, result.stdout
         assert (yam_root / "var/horohi.soloist/favorites.uri").read_text() == "spotify:user:account_123-example.4:collection\n"
 
         # 5. Standalone /data/opt/soloist start.sh update mode
@@ -357,7 +365,7 @@ def test_soloist_setup():
         subprocess.run(
             [str(sa_dir / "scripts/soloist-cli"), "setup"],
             env=sa_env,
-            input="spak_newkey\nNew Station\n\n\nn\n",
+            input="spak_newkey\nNew Station\n\n1\n\nn\nn\n",
             capture_output=True,
             text=True,
             check=True,
@@ -439,7 +447,8 @@ int main(void) {
         # 4. Verify stop.sh does not kill a running shell process named 'soloist' (e.g. soloist update/restart)
         sh_copy = tmp / "soloist"
         sh_copy.symlink_to("/bin/sh")
-        cli_proc = subprocess.Popen([str(sh_copy), "-c", "sleep 5"])
+        # BusyBox selects applets by argv[0], so pass the real shell name.
+        cli_proc = subprocess.Popen(["sh", "-c", "sleep 30; :"], executable=str(sh_copy))
         try:
             subprocess.run(["/bin/sh", str(ROOT / "scripts/stop.sh")], env=st_env, check=True, capture_output=True)
             assert cli_proc.poll() is None, "stop.sh killed unrelated shell CLI process"
@@ -524,7 +533,8 @@ esac
         payload = tmp / "payload"
         for path in ("bin/soloist", "bin/soloist-bridge", "bin/curl", "lib64/ld-linux-aarch64.so.1",
                      "scripts/soloist-cli", "scripts/control.sh", "scripts/request_state.sh",
-                     "scripts/search_and_play.sh", "scripts/stop.sh", "scripts/status.sh",
+                     "scripts/search_and_play.sh", "scripts/spotify-library.sh", "scripts/spotify-search.awk",
+                     "scripts/stop.sh", "scripts/status.sh",
                      "scripts/soloist-ram-guard.sh", "scripts/migrate-standalone-guard.sh",
                      "scripts/migrate-standalone-start.sh"):
             file = payload / path
@@ -776,7 +786,55 @@ nohup /data/opt/soloist/bin/soloist \\
         start.write_text(custom)
         subprocess.run(["sh", str(helper), str(app)], env=env_micro, check=True)
         assert start.read_text() == custom
+
+        # Mini 2 updates preserve the old launcher and add one guard invocation.
+        start.write_text(m130 + f'nohup "{app}/bin/soloist-bridge" &\n')
+        env_mini2 = {"PATH": "/bin:/usr/bin", "SOLOIST_DT_COMPAT": "yandex,station-mini2"}
+        subprocess.run(["sh", str(helper), str(app)], env=env_mini2, check=True)
+        mini2_start = start.read_text()
+        assert mini2_start.startswith(m130), mini2_start
+        assert f'"{app}/scripts/audio-owner.sh" watch "{app}/data/bridge.pid"' in mini2_start
+        subprocess.run(["sh", str(helper), str(app)], env=env_mini2, check=True)
+        assert start.read_text() == mini2_start
         print("PASS standalone start.sh migration handles v1.0.0, v1.3.0 continuation, plum extvol, and custom scripts")
+
+
+def test_audio_owner_waits_for_bridge():
+    with tempfile.TemporaryDirectory(prefix="soloist-audio-owner-") as d:
+        tmp = pathlib.Path(d)
+        (tmp / "bin").mkdir()
+        pidof = tmp / "bin/pidof"
+        pidof.write_text('#!/bin/sh\ntouch "$AUDIO_OWNER_PROBED"\nexit 1\n')
+        pidof.chmod(0o755)
+        script = tmp / "audio-owner.sh"
+        script.write_text((ROOT / "scripts/audio-owner.sh").read_text()
+                          .replace("/tmp/", str(tmp) + "/").replace("/proc/", str(tmp / "proc") + "/"))
+        probed = tmp / "probed"
+        pidfile = tmp / "bridge.pid"
+        (tmp / "soloist.audio-owner").write_text("spotify\n")
+        env = {**os.environ, "PATH": f'{tmp / "bin"}:/bin:/usr/bin', "AUDIO_OWNER_PROBED": str(probed)}
+        proc = subprocess.Popen(["sh", str(script), "watch", str(pidfile)],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(40):
+                if probed.exists():
+                    break
+                time.sleep(0.05)
+            assert probed.exists() and proc.poll() is None, "guard must wait for the bridge"
+            comm = tmp / "proc/4321/comm"
+            comm.parent.mkdir(parents=True)
+            comm.write_text("soloist-bridge\n")
+            pidfile.write_text("4321\n")
+            assert proc.stdout.readline().strip() == "[audio-owner] Mini 2 mode-aware audio handoff started"
+            comm.write_text("sh\n")
+            stdout, stderr = proc.communicate(timeout=3)
+            assert proc.returncode == 0 and "Bridge stopped" in stdout, (stdout, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.communicate(timeout=3)
+        assert not (tmp / "soloist-audio-owner.lock").exists()
+        print("PASS Mini 2 audio guard waits for bridge startup and stops on PID change")
 
 
 def test_doctor_report():
@@ -884,6 +942,14 @@ def test_cli_voice_mode():
         bad = subprocess.run(["sh", str(cli), "mode", "invalid"], env=env,
                              capture_output=True, text=True)
         assert bad.returncode == 2
+
+        (root / "spotify_api.conf").write_text('DISABLE_YANDEX_MUSIC="on"\n')
+        subprocess.run(["sh", str(cli), "mode", "remote"], env=env, check=True, capture_output=True)
+        status = subprocess.check_output(["sh", str(cli), "status"], env=env, text=True)
+        assert "Пульт (управление активным устройством)" in status, status
+        blocked = subprocess.run(["sh", str(cli), "mode", "yandex"], env=env, capture_output=True)
+        assert blocked.returncode != 0
+        assert (root / "data/requests/mode_state").read_text() == "remote\n"
         print("PASS soloist mode CLI status, transitions, and request files")
 
 
@@ -898,6 +964,7 @@ if __name__ == "__main__":
     test_alsa_card_name()
     test_plum_external_volume()
     test_standalone_start_migration()
+    test_audio_owner_waits_for_bridge()
     test_doctor_report()
     test_cli_voice_mode()
     print("ALL YAM V2 MODE TESTS PASSED!")

@@ -24,15 +24,6 @@ CACHE_DIR="$YAM_RUN/soloist_cache"
 mkdir -p "$CONF_DIR" "$DATA_ROOT/requests" "$DATA_ROOT/cache" "$CACHE_DIR/cache" "$CACHE_DIR/Storage"
 chmod 700 "$DATA_ROOT/requests" 2>/dev/null || true
 
-# YAM may preserve an existing provider command in $YAM_ROOT/bin on package
-# upgrades. Refresh it explicitly so `soloist setup` always runs this package's
-# CLI, not a previously installed script with the same command name.
-if [ -f "$PKG_SHARE/scripts/soloist-cli" ]; then
-    mkdir -p "$YAM_ROOT/bin"
-    cp -f "$PKG_SHARE/scripts/soloist-cli" "$YAM_ROOT/bin/soloist"
-    chmod 755 "$YAM_ROOT/bin/soloist" 2>/dev/null || true
-fi
-
 if [ ! -L "$DATA_ROOT/cache/Storage" ]; then
     rm -rf "$DATA_ROOT/cache/Storage" 2>/dev/null || true
     ln -sfn "$CACHE_DIR/Storage" "$DATA_ROOT/cache/Storage" 2>/dev/null || true

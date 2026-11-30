@@ -58,6 +58,10 @@ static const char *get_censor_path(void) { return "/tmp/censor"; }
 static int is_web_or_culinary_intent(const char *s) { (void)s; return 0; }
 static int is_yandex_music_preference(const char *s) { (void)s; return 0; }
 static int send_alice_tts(int fd, const char *s) { (void)fd; (void)s; return 0; }
+#define AUDIO_OWNER_QUASAR 0
+#define AUDIO_OWNER_SPOTIFY 1
+static void set_speaker_audio_owner(int owner) { (void)owner; }
+static int g_resume_spotify_after_tts, yandex_music_disabled;
 static int playback_status = 0;
 static char current_track_name[128] = {0};
 static char current_artist_name[128] = {0};
@@ -74,7 +78,7 @@ helpers = (
     + "\n"
     + text_json_src[text_json_src.index("static void trim_trailing_voice_punct"):text_json_src.index("static void append_artist_name")]
 )
-voice_func = source[source.index("static void apply_voice_mode"):source.index("/* =========================================================================")]
+voice_func = source[source.index("static int apply_voice_mode"):source.index("/* =========================================================================")]
 
 test_c = prefix + helpers + voice_func + '''
 int main(void) {
@@ -572,7 +576,7 @@ with tempfile.TemporaryDirectory() as td:
     mode_fns = slice_between(
         source,
         "static int parse_voice_mode_value(const char *val) {",
-        "static void handle_quasar_io_stream(",
+        "static int spotify_handles_media_buttons(",
     )
     join_fn = slice_between(
         source,
@@ -594,6 +598,7 @@ with tempfile.TemporaryDirectory() as td:
 static int voice_mode = VOICE_MODE_SPOTIFY;
 static int yandex_music_active = 0;
 static long long yandex_music_handoff_ms = 0;
+static int yandex_music_disabled;
 static const char *g_test_req_dir = "{req_dir}";
 static const char *g_test_conf = "{conf_p}";
 static const char *get_requests_dir(void) {{ return g_test_req_dir; }}
@@ -606,16 +611,23 @@ static int sys_close(int fd) {{ return close(fd); }}
 static int sys_unlink(const char *p) {{ return unlink(p); }}
 static int mem_equal(const void *a, const void *b, unsigned long n) {{ return memcmp(a, b, n) == 0; }}
 static int str_equal(const char *a, const char *b) {{ return strcmp(a, b) == 0; }}
-static void apply_voice_mode(int mode);
+static int apply_voice_mode(int mode);
+static void persist_voice_mode(int mode);
+static void log_msg(const char *s) {{ (void)s; }}
+static void send_cancel_alice(int fd) {{ (void)fd; }}
+static void resume_spotify_after_yandex(void) {{}}
 
 {join_fn}
 {mode_fns}
 
-static void apply_voice_mode(int mode) {{
-    if (mode < VOICE_MODE_SPOTIFY || mode > VOICE_MODE_REMOTE) return;
+static void persist_voice_mode(int mode) {{ persist_voice_mode_impl(mode); }}
+
+static int apply_voice_mode(int mode) {{
+    if (mode < VOICE_MODE_SPOTIFY || mode > VOICE_MODE_REMOTE) return 0;
     voice_mode = mode;
     yandex_music_active = (mode == VOICE_MODE_YANDEX);
     persist_voice_mode_impl(mode);
+    return 0;
 }}
 
 int main(void) {{
@@ -634,7 +646,7 @@ int main(void) {{
     f = fopen("{req_dir}/mode", "w");
     fprintf(f, "spotify\\n");
     fclose(f);
-    check_mode_request();
+    check_mode_request(-1);
     if (voice_mode != VOICE_MODE_SPOTIFY || yandex_music_active != 0) return 3;
     if (access("{req_dir}/mode", F_OK) == 0) return 4;
 

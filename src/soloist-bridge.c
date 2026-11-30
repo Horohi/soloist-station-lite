@@ -317,6 +317,8 @@ static int yandex_music_disabled = 0;    // setup option: keep voice routing in 
 #define AUDIO_OWNER_QUASAR  0
 #define AUDIO_OWNER_SPOTIFY 1
 static int voice_mode = VOICE_MODE_SPOTIFY;
+static int64_t media_button_activity_ms = 0;
+static int native_media_started = 0;
 static int repeat_mode = 0; // 0=off, 1=context, 2=track
 static int g_audio_owner_supported = 0;
 static int g_speaker_audio_owner = -1;
@@ -647,19 +649,19 @@ static void handle_soloist_ws_json(const char *json) {
         if (str_equal(status_str, "playing")) {
             playback_status = 1;
             playback_speed = 1;
-            spotify_is_active = spotify_device_is_active;
-            if (voice_mode == VOICE_MODE_SPOTIFY && spotify_device_is_active) {
-                set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
-            }
             int64_t ws_now = now_ms();
-            int in_handoff_grace = (yandex_music_active && yandex_music_handoff_ms > 0 &&
-                                    ws_now >= yandex_music_handoff_ms &&
-                                    (ws_now - yandex_music_handoff_ms) < 5000);
-            if (spotify_device_is_active && !in_handoff_grace) {
+            // A late status from the outgoing Spotify session cannot take
+            // back the speaker once Quasar has confirmed native playback.
+            int keeping_native = yandex_music_active && yandex_music_handoff_ms > 0 &&
+                (native_media_started || ws_now - yandex_music_handoff_ms < 5000);
+            spotify_is_active = spotify_device_is_active && !keeping_native;
+            if (spotify_is_active) {
                 yandex_music_active = 0;
                 yandex_music_handoff_ms = 0;
+                native_media_started = 0;
+                if (voice_mode == VOICE_MODE_SPOTIFY) set_speaker_audio_owner(AUDIO_OWNER_SPOTIFY);
             }
-            if (spotify_device_is_active && led_fx_active_type() == LED_FX_SEARCH) {
+            if (spotify_is_active && led_fx_active_type() == LED_FX_SEARCH) {
                 led_fx_trigger(LED_FX_PLAY);
             }
         } else if (str_equal(status_str, "paused")) {
@@ -925,6 +927,40 @@ static void resume_spotify_after_tts(void) {
     run_soloist_cmd("play-handoff");
 }
 
+static int names_yandex_music_source(const char *text) {
+    return str_contains(text, "в яндекс") || str_contains(text, "на яндекс") ||
+           str_contains(text, "из яндекс") || str_contains(text, "в я.музык");
+}
+
+static int is_explicit_yandex_music_request(const char *text) {
+    if (names_yandex_music_source(text)) return 1;
+    if (has_explicit_media_marker(text)) return 0;
+    return str_contains(text, "яндекс музык") || str_contains(text, "яндекс.музык") ||
+           str_contains(text, "яндекс-музык") || str_contains(text, "я.музык") ||
+           str_contains(text, "моя волна") || str_contains(text, "мою волн") ||
+           str_contains(text, "моей волн");
+}
+
+static void yield_to_native_media(int64_t now) {
+    int was_local = spotify_device_is_active || spotify_is_active;
+    yandex_music_active = 1;
+    yandex_music_handoff_ms = was_local ? now : 0;
+    spotify_is_active = 0;
+    led_fx_clear();
+    if (was_local) run_soloist_cmd("deactivate");
+}
+
+static void route_yandex_music_request(int quasar_fd) {
+    if (yandex_music_disabled) {
+        log_msg("[bridge] Yandex Music request blocked by setup\n");
+        trigger_alice_suppression(quasar_fd, 3000);
+        send_alice_tts(quasar_fd, "Яндекс Музыка отключена в настройках Soloist");
+        return;
+    }
+    log_msg("[bridge] Yandex Music/Radio preference requested, leaving to native Alice\n");
+    yield_to_native_media(now_ms());
+}
+
 static void resume_spotify_after_yandex(void) {
     g_resume_spotify_after_tts = 0;
     spotify_is_active = 1;
@@ -1008,7 +1044,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         yandex_music_handoff_ms = 0;
         if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
         led_fx_trigger(LED_FX_PLAY);
-        run_controller("unlike-current", 0);
+        run_controller("unlike-current", voice_mode == VOICE_MODE_REMOTE ? "1" : "0");
         return;
     }
 
@@ -1019,7 +1055,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         yandex_music_handoff_ms = 0;
         if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
         led_fx_trigger(LED_FX_PLAY);
-        run_controller("like-current", 0);
+        run_controller("like-current", voice_mode == VOICE_MODE_REMOTE ? "1" : "0");
         return;
     }
 
@@ -1038,11 +1074,8 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
 
     // The words after an explicit playlist command belong to its title.
     if (is_named_playlist_request(lower_buf)) {
-        if (str_contains(lower_buf, "в яндекс") || str_contains(lower_buf, "на яндекс") ||
-            str_contains(lower_buf, "из яндекс") || str_contains(lower_buf, "в я.музык")) {
-            log_msg("[bridge] Yandex Music playlist request blocked outside Yandex mode\n");
-            trigger_alice_suppression(quasar_fd, 3000);
-            send_alice_tts(quasar_fd, "Яндекс Музыка доступна в режиме Яндекс");
+        if (names_yandex_music_source(lower_buf)) {
+            route_yandex_music_request(quasar_fd);
             return;
         }
         log_msg("[bridge] Action: PLAYLIST SEARCH\n");
@@ -1061,8 +1094,10 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         return;
     }
 
-    if (is_yandex_music_preference(lower_buf)) {
-        log_msg("[bridge] Native Yandex Music handoff disabled outside Yandex mode; routing through Spotify\n");
+    if (is_explicit_yandex_music_request(lower_buf) ||
+        (!yandex_music_disabled && is_yandex_music_preference(lower_buf))) {
+        route_yandex_music_request(quasar_fd);
+        return;
     }
 
     // Check "что играет" / track info query (only when not an explicit search like "включи песню ...")
@@ -1448,6 +1483,7 @@ static void check_tts_request(int quasar_fd) {
     if (str_equal(code, "cfg")) phrase = "Нет настроек Спотифай";
     else if (str_equal(code, "net")) phrase = "Нет связи со Спотифай";
     else if (str_equal(code, "playerr")) phrase = "Не удалось запустить Spotify на колонке";
+    else if (str_equal(code, "noplaylist")) phrase = "Не нашла такой плейлист в Спотифай";
     else if (str_equal(code, "limit")) phrase = "Спотифай просит подождать";
     else if (str_equal(code, "auth")) phrase = "Нужно заново войти в Спотифай";
     else if (str_equal(code, "nodev")) phrase = "Нет активного устройства Спотифай";
@@ -1646,7 +1682,40 @@ static void check_mode_request(int quasar_fd) {
     }
 }
 
-static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now) {
+static int spotify_handles_media_buttons(void) {
+    if (voice_mode == VOICE_MODE_YANDEX) return spotify_device_is_active;
+    return !yandex_music_active || yandex_music_disabled;
+}
+
+static void handle_native_media_state(int media_state, int quasar_fd, int64_t now) {
+    if (media_state == 0) {
+        // An early idle update can precede the start of an explicit handoff.
+        if (native_media_started && voice_mode != VOICE_MODE_YANDEX) {
+            yandex_music_active = 0;
+            yandex_music_handoff_ms = 0;
+        }
+        native_media_started = 0;
+        return;
+    }
+    if (media_state == 1) {
+        if (yandex_music_active) native_media_started = 1;
+        return;
+    }
+    if (spotify_handles_media_buttons() && media_button_activity_ms > 0 &&
+        now - media_button_activity_ms < 4000) {
+        // Quasar also receives the physical event and may start local media
+        // after the button handler's first pause request.
+        send_playback_pause(quasar_fd);
+        return;
+    }
+    if (yandex_music_disabled) return;
+    native_media_started = 1;
+    if (yandex_music_active) return;
+    log_msg("[bridge] Native Quasar media playback detected, yielding Spotify\n");
+    yield_to_native_media(now);
+}
+
+static void handle_quasar_io_stream(int *fd_ptr, int quasar_fd, int revents) {
     if (!fd_ptr || *fd_ptr < 0) return;
     if (revents & 0x0001) {
         long n = sys_read(*fd_ptr, quasar_io_buf + quasar_io_buf_pos, sizeof(quasar_io_buf) - quasar_io_buf_pos);
@@ -1668,17 +1737,8 @@ static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now) {
             }
             if (quasar_io_buf_pos < 4 + fl) break;
             int media_state = 0;
-            if (parse_quasar_io_media_state(quasar_io_buf + 4, fl, &media_state) &&
-                voice_mode == VOICE_MODE_YANDEX && media_state == 2 && !yandex_music_active) {
-                int was_local = (spotify_device_is_active || spotify_is_active);
-                log_msg("[bridge] Native Quasar media playback detected, yielding Spotify\n");
-                yandex_music_active = 1;
-                yandex_music_handoff_ms = now;
-                spotify_is_active = 0;
-                led_fx_clear();
-                if (was_local) {
-                    run_soloist_cmd("deactivate");
-                }
+            if (parse_quasar_io_media_state(quasar_io_buf + 4, fl, &media_state)) {
+                handle_native_media_state(media_state, quasar_fd, now_ms());
             }
             unsigned long rem = quasar_io_buf_pos - (4 + fl);
             for (unsigned long i = 0; i < rem; i++) quasar_io_buf[i] = quasar_io_buf[4 + fl + i];
@@ -2047,6 +2107,123 @@ void _start(void) {
 
         int ret = sys_ppoll(pfd, nfds, &tmo, 0, 0);
         if (ret > 0) {
+            // Claim media keys before processing native playback from the same poll batch.
+            // Check Input devices (Multi-device monitoring across all Stations)
+            if (input_start_idx >= 0) {
+                for (int i = 0; i < num_input_fds; i++) {
+                    int p_idx = input_start_idx + i;
+                    if (pfd[p_idx].revents & 0x0001) {
+                        struct {
+                            uint32_t tv_sec_lo;
+                            uint32_t tv_sec_hi;
+                            uint32_t tv_usec_lo;
+                            uint32_t tv_usec_hi;
+                            uint16_t type;
+                            uint16_t code;
+                            int32_t value;
+                        } ev;
+
+                        while (sys_read(input_fds[i], &ev, sizeof(ev)) == sizeof(ev)) {
+                            int is_play_pause_key = (ev.code == 164   /* KEY_PLAYPAUSE */ ||
+                                                     ev.code == 119   /* KEY_PAUSE */ ||
+                                                     ev.code == 128   /* KEY_STOP */ ||
+                                                     ev.code == 166   /* KEY_STOPCD */ ||
+                                                     ev.code == 207   /* KEY_PLAY */);
+                            int is_touch_voice_key = (ev.code == 0x246 /* KEY_VOICECOMMAND */ ||
+                                                      ev.code == 0x100 /* BTN_0 */ ||
+                                                      ev.code == 353   /* KEY_SELECT */);
+                            int is_next_key = (ev.code == 163 /* KEY_NEXTSONG */ ||
+                                               ev.code == 159 /* KEY_FORWARD */ ||
+                                               ev.code == 208 /* KEY_FASTFORWARD */);
+                            int is_prev_key = (ev.code == 165 /* KEY_PREVIOUSSONG */ ||
+                                               ev.code == 158 /* KEY_BACK */ ||
+                                               ev.code == 168 /* KEY_REWIND */);
+
+                            if (ev.type == 1 /* EV_KEY */) {
+                                if (!spotify_handles_media_buttons()) {
+                                    touch_down_start = 0;
+                                    touch_is_down = 0;
+                                    last_touch_release_time = 0;
+                                    continue;
+                                }
+                                if (is_next_key && ev.value == 1) {
+                                    log_msg("[bridge] Hardware key NEXT pressed\n");
+                                    trigger_alice_suppression(quasar_fd, 3000);
+                                    led_fx_trigger(LED_FX_NEXT);
+                                    run_soloist_cmd("next");
+                                    continue;
+                                }
+                                if (is_prev_key && ev.value == 1) {
+                                    log_msg("[bridge] Hardware key PREV pressed\n");
+                                    trigger_alice_suppression(quasar_fd, 3000);
+                                    led_fx_trigger(LED_FX_PREV);
+                                    run_soloist_cmd("prev");
+                                    continue;
+                                }
+                                if (is_play_pause_key || is_touch_voice_key) {
+                                    if (ev.value == 1) { // Press
+                                        touch_down_start = 1;
+                                        touch_down_time = now_ms();
+                                        touch_is_down = 1;
+                                        media_button_activity_ms = touch_down_time;
+                                        // Suppress Alice immediately on press down
+                                        trigger_alice_suppression(quasar_fd, 4000);
+                                    } else if (ev.value == 0) { // Release
+                                        if (touch_down_start) {
+                                            int64_t dur = now_ms() - touch_down_time;
+                                            if (is_play_pause_key || dur < 700) {
+                                                int64_t now_tap = now_ms();
+                                                media_button_activity_ms = now_tap;
+                                                if (last_touch_release_time > 0 &&
+                                                    now_tap - last_touch_release_time < 380) {
+                                                    // Double tap -> NEXT TRACK!
+                                                    log_msg("[bridge] Double-tap detected -> NEXT TRACK\n");
+                                                    last_touch_release_time = 0;
+                                                    trigger_alice_suppression(quasar_fd, 3000);
+                                                    led_fx_trigger(LED_FX_NEXT);
+                                                    run_soloist_cmd("next");
+                                                } else {
+                                                    last_touch_release_time = now_tap;
+                                                    log_msg("[bridge] Button / Touch TAP detected -> TOGGLE PLAY/PAUSE\n");
+                                                    trigger_alice_suppression(quasar_fd, 4000);
+                                                    if (playback_status == 1) {
+                                                        log_msg("[bridge] Instant action: PAUSE\n");
+                                                        spotify_is_active = 0;
+                                                        led_fx_clear();
+                                                        run_soloist_cmd("pause");
+                                                    } else if (playback_status == 2) {
+                                                        log_msg("[bridge] Instant action: PLAY\n");
+                                                        led_fx_trigger(LED_FX_PLAY);
+                                                        run_soloist_cmd(voice_mode == VOICE_MODE_REMOTE ? "play-remote" : "play");
+                                                    } else {
+                                                        if (voice_mode == VOICE_MODE_REMOTE) {
+                                                            run_controller("toggle-remote", 0);
+                                                        } else {
+                                                            run_toggle();
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                log_msg("[bridge] Button / Touch HOLD -> ALICE TRIGGER\n");
+                                                media_button_activity_ms = 0;
+                                                cancel_alice_until_ms = 0;
+                                            }
+                                        }
+                                        touch_down_start = 0;
+                                        touch_is_down = 0;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (pfd[p_idx].revents & (0x0008 | 0x0010 | 0x0020)) {
+                        log_msg("[bridge] Input device error on fd, reopening...\n");
+                        for (int k = 0; k < num_input_fds; k++) sys_close(input_fds[k]);
+                        num_input_fds = 0;
+                        break;
+                    }
+                }
+            }
+
             // Check Quasar socket
             if (quasar_idx >= 0 && (pfd[quasar_idx].revents & 0x0001)) {
                 long n = sys_read(quasar_fd, quasar_buf + quasar_buf_pos, sizeof(quasar_buf) - quasar_buf_pos);
@@ -2217,7 +2394,9 @@ void _start(void) {
                                         uint64_t m_id = 0;
                                         if (find_field(method_body, method_len, 1, 0, 0, 0, &m_id)) {
                                             log_msg("[bridge] Gesture PlaybackControlCapability received\n");
-                                            if (!yandex_music_active) {
+                                            if (spotify_handles_media_buttons() && !touch_is_down &&
+                                                (media_button_activity_ms == 0 ||
+                                                 now_ms() - media_button_activity_ms >= 380)) {
                                                 if (m_id == 0) { // PLAY
                                                     handle_voice_recognition(quasar_fd, "играй", 10);
                                                 } else if (m_id == 1) { // PAUSE
@@ -2262,7 +2441,7 @@ void _start(void) {
 
             // Process incoming IOEvents from Quasar IOHub (9910)
             if (quasar_io_idx >= 0) {
-                handle_quasar_io_stream(&quasar_io_fd, pfd[quasar_io_idx].revents, now);
+                handle_quasar_io_stream(&quasar_io_fd, quasar_fd, pfd[quasar_io_idx].revents);
             }
 
             // Read Quasar Volume state stream (9921 stereo_pair)
@@ -2298,116 +2477,6 @@ void _start(void) {
                 sys_close(quasar_vol_fd);
                 quasar_vol_fd = -1;
                 quasar_vol_buf_pos = 0;
-            }
-
-            // shortcut: аппаратный старт подтверждается следующим WS; пересмотреть, если задержка мешает обычному управлению.
-            // Check Input devices (Multi-device monitoring across all Stations)
-            if (input_start_idx >= 0) {
-                for (int i = 0; i < num_input_fds; i++) {
-                    int p_idx = input_start_idx + i;
-                    if (pfd[p_idx].revents & 0x0001) {
-                        struct {
-                            uint32_t tv_sec_lo;
-                            uint32_t tv_sec_hi;
-                            uint32_t tv_usec_lo;
-                            uint32_t tv_usec_hi;
-                            uint16_t type;
-                            uint16_t code;
-                            int32_t value;
-                        } ev;
-
-                        while (sys_read(input_fds[i], &ev, sizeof(ev)) == sizeof(ev)) {
-                            int is_play_pause_key = (ev.code == 164   /* KEY_PLAYPAUSE */ ||
-                                                     ev.code == 119   /* KEY_PAUSE */ ||
-                                                     ev.code == 128   /* KEY_STOP */ ||
-                                                     ev.code == 166   /* KEY_STOPCD */ ||
-                                                     ev.code == 207   /* KEY_PLAY */);
-                            int is_touch_voice_key = (ev.code == 0x246 /* KEY_VOICECOMMAND */ ||
-                                                      ev.code == 0x100 /* BTN_0 */ ||
-                                                      ev.code == 353   /* KEY_SELECT */);
-                            int is_next_key = (ev.code == 163 /* KEY_NEXTSONG */ ||
-                                               ev.code == 159 /* KEY_FORWARD */ ||
-                                               ev.code == 208 /* KEY_FASTFORWARD */);
-                            int is_prev_key = (ev.code == 165 /* KEY_PREVIOUSSONG */ ||
-                                               ev.code == 158 /* KEY_BACK */ ||
-                                               ev.code == 168 /* KEY_REWIND */);
-
-                            if (ev.type == 1 /* EV_KEY */) {
-                                if (voice_mode == VOICE_MODE_YANDEX && !spotify_device_is_active) {
-                                    continue;
-                                }
-                                if (is_next_key && ev.value == 1) {
-                                    log_msg("[bridge] Hardware key NEXT pressed\n");
-                                    trigger_alice_suppression(quasar_fd, 3000);
-                                    led_fx_trigger(LED_FX_NEXT);
-                                    run_soloist_cmd("next");
-                                    continue;
-                                }
-                                if (is_prev_key && ev.value == 1) {
-                                    log_msg("[bridge] Hardware key PREV pressed\n");
-                                    trigger_alice_suppression(quasar_fd, 3000);
-                                    led_fx_trigger(LED_FX_PREV);
-                                    run_soloist_cmd("prev");
-                                    continue;
-                                }
-                                if (is_play_pause_key || is_touch_voice_key) {
-                                    if (ev.value == 1) { // Press
-                                        touch_down_start = 1;
-                                        touch_down_time = now_ms();
-                                        touch_is_down = 1;
-                                        // Suppress Alice immediately on press down
-                                        trigger_alice_suppression(quasar_fd, 4000);
-                                    } else if (ev.value == 0) { // Release
-                                        if (touch_down_start) {
-                                            int64_t dur = now_ms() - touch_down_time;
-                                            if (is_play_pause_key || dur < 700) {
-                                                int64_t now_tap = now_ms();
-                                                if (now_tap - last_touch_release_time < 380) {
-                                                    // Double tap -> NEXT TRACK!
-                                                    log_msg("[bridge] Double-tap detected -> NEXT TRACK\n");
-                                                    last_touch_release_time = 0;
-                                                    trigger_alice_suppression(quasar_fd, 3000);
-                                                    led_fx_trigger(LED_FX_NEXT);
-                                                    run_soloist_cmd("next");
-                                                } else {
-                                                    last_touch_release_time = now_tap;
-                                                    log_msg("[bridge] Button / Touch TAP detected -> TOGGLE PLAY/PAUSE\n");
-                                                    trigger_alice_suppression(quasar_fd, 4000);
-                                                    if (playback_status == 1) {
-                                                        log_msg("[bridge] Instant action: PAUSE\n");
-                                                        spotify_is_active = 0;
-                                                        led_fx_clear();
-                                                        run_soloist_cmd("pause");
-                                                    } else if (playback_status == 2) {
-                                                        log_msg("[bridge] Instant action: PLAY\n");
-                                                        led_fx_trigger(LED_FX_PLAY);
-                                                        run_soloist_cmd(voice_mode == VOICE_MODE_REMOTE ? "play-remote" : "play");
-                                                    } else {
-                                                        if (voice_mode == VOICE_MODE_REMOTE) {
-                                                            run_controller("toggle-remote", 0);
-                                                        } else {
-                                                            run_toggle();
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                log_msg("[bridge] Button / Touch HOLD -> ALICE TRIGGER\n");
-                                                cancel_alice_until_ms = 0;
-                                            }
-                                        }
-                                        touch_down_start = 0;
-                                        touch_is_down = 0;
-                                    }
-                                }
-                            }
-                        }
-                    } else if (pfd[p_idx].revents & (0x0008 | 0x0010 | 0x0020)) {
-                        log_msg("[bridge] Input device error on fd, reopening...\n");
-                        for (int k = 0; k < num_input_fds; k++) sys_close(input_fds[k]);
-                        num_input_fds = 0;
-                        break;
-                    }
-                }
             }
 
             // Check Soloist WS socket

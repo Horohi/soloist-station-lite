@@ -168,9 +168,7 @@ request_dispatch() {
         flock -u 8
         return 1
     fi
-    _handoff_play=0
     if [ "$1" = play-handoff ]; then
-        _handoff_play=1
         set -- play
     fi
     if [ "$1" = auto-next ] || [ "$1" = auto-repeat ]; then
@@ -292,18 +290,10 @@ EOF
         result=$?
         if [ "$result" != 0 ]; then
             request_report "$action" activate "$result"
-            # The local Soloist control socket can report an activation error
-            # after Quasar has already released the speaker. Do not abandon
-            # the handoff: `play` can still start the current Spotify stream.
-            sleep 0.5
+            flock -u 8
+            return "$result"
         fi
-        if [ "$_handoff_play" = 1 ]; then
-            # Yandex/Quasar may still be releasing its native output after cancel_alice.
-            # Give the Station audio route time to settle before starting Spotify audio.
-            sleep 2
-        else
-            sleep 0.3 # Allow Alice to release ALSA dmix, as in the bridge's previous play path.
-        fi
+        sleep 0.3
     fi
     if [ "$1" = play ] && [ -n "${2:-}" ]; then
         selection_before=$(cat "$STATE_DIR/track" 2>/dev/null)

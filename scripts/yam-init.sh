@@ -71,7 +71,7 @@ start_audio_owner_guard() {
     [ -r /proc/device-tree/compatible ] || return 0
     _compat=$(tr '\000' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
     case "$_compat" in *station-mini2*) ;; *) return 0 ;; esac
-    run_detached sh "$PKG_SHARE/scripts/audio-owner.sh" watch \
+    run_detached sh "$PKG_SHARE/scripts/audio-owner.sh" watch "$DATA_ROOT/bridge.pid" \
         >/tmp/soloist-audio-owner.log 2>&1 &
 }
 

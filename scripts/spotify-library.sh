@@ -16,10 +16,9 @@ CURL_BIN="$BASE_DIR/bin/curl"
 REDIRECT_URI='http://127.0.0.1:8888/callback'
 RESP_FILE="$DATA_ROOT/spotify-library-response.$$"
 HEAD_FILE="$DATA_ROOT/spotify-library-headers.$$"
-PAGE_FILE=
 
 mkdir -p "$DATA_ROOT" || exit 1
-trap 'rm -f "$RESP_FILE" "$HEAD_FILE"; [ -z "$PAGE_FILE" ] || rm -f "$PAGE_FILE"' EXIT HUP INT TERM
+trap 'rm -f "$RESP_FILE" "$HEAD_FILE"' EXIT HUP INT TERM
 
 if [ -f "$API_CONF" ]; then
     . "$API_CONF"
@@ -94,10 +93,6 @@ refresh_access_token() {
     _issued=$(read_auth_value authorized_at)
     case "$_issued" in ''|*[!0-9]*) _issued=0;; esac
     _now=$(date +%s) || return 1
-    if [ "$_issued" -eq 0 ] || [ "$((_now - _issued))" -ge 15552000 ]; then
-        echo 'Разрешение Spotify истекло. Запустите soloist auth и подтвердите доступ заново.' >&2
-        return 1
-    fi
     [ -n "$_refresh" ] || { echo 'Нет токена обновления. Запустите soloist auth.' >&2; return 1; }
     _http=$("$CURL_BIN" $CURL_OPTS -D "$HEAD_FILE" -o "$RESP_FILE" -w '%{http_code}' \
         -u "$SPOTIFY_CLIENT_ID:$SPOTIFY_CLIENT_SECRET" \
@@ -106,7 +101,9 @@ refresh_access_token() {
     _access=$(json_string access_token "$RESP_FILE")
     if [ "$_http" != 200 ] || [ -z "$_access" ]; then
         _err=$(json_string error "$RESP_FILE")
-        if [ "$_err" = invalid_grant ]; then
+        if [ "$_http" = 400 ] && [ "$_err" = invalid_grant ]; then
+            # The refresh lock is held here, so this cannot delete a newer login.
+            rm -f "$AUTH_FILE" || return 1
             echo 'Spotify больше не принимает сохранённое разрешение. Запустите soloist auth.' >&2
         else
             echo "Не удалось обновить разрешение Spotify (HTTP $_http)." >&2
@@ -132,7 +129,15 @@ get_access_token() {
     _now=$(date +%s) || return 1
     ACCESS_TOKEN=$(read_auth_value access_token)
     if [ -n "$ACCESS_TOKEN" ] && [ "$_now" -lt "$_expiry" ]; then return 0; fi
-    refresh_access_token
+    (flock -x 7 || exit 1
+     _expiry=$(read_auth_value expires_at)
+     case "$_expiry" in ''|*[!0-9]*) _expiry=0;; esac
+     if [ "$(date +%s)" -ge "$_expiry" ] || [ -z "$(read_auth_value access_token)" ]; then
+         refresh_access_token || exit 1
+     fi
+    ) 7>"$DATA_ROOT/oauth.lock" || return 1
+    ACCESS_TOKEN=$(read_auth_value access_token)
+    [ -n "$ACCESS_TOKEN" ]
 }
 
 api_request() {
@@ -142,8 +147,8 @@ api_request() {
         2??) return 0;;
         401) echo 'Spotify отклонил токен. Запустите soloist auth.' >&2; return 1;;
         429) echo 'Spotify просит подождать перед следующим запросом.' >&2; return 1;;
-        000) printf '[spotify-library] Web API connection failed (HTTP 000)\n' >> "$DATA_ROOT/spotify-library.log"; echo 'Не удалось подключиться к Spotify API.' >&2; return 1;;
-        *) printf '[spotify-library] Web API request failed (HTTP %s)\n' "$HTTP_STATUS" >> "$DATA_ROOT/spotify-library.log"; echo "Spotify API вернул HTTP $HTTP_STATUS." >&2; return 1;;
+        000) printf '[spotify-library] Web API connection failed (HTTP 000)\n' >> "/tmp/soloist-library.log"; echo 'Не удалось подключиться к Spotify API.' >&2; return 1;;
+        *) printf '[spotify-library] Web API request failed (HTTP %s)\n' "$HTTP_STATUS" >> "/tmp/soloist-library.log"; echo "Spotify API вернул HTTP $HTTP_STATUS." >&2; return 1;;
     esac
 }
 
@@ -181,55 +186,58 @@ authorize() {
     _now=$(date +%s) || return 1
     _scope=$(json_string scope "$RESP_FILE")
     [ -n "$_scope" ] || _scope='user-library-modify user-library-read user-read-currently-playing'
-    save_tokens "$_access" "$_refresh" "$((_now + _seconds - 60))" "$_now" "$_scope" || return 1
+    (flock -x 7 && save_tokens "$_access" "$_refresh" "$((_now + _seconds - 60))" "$_now" "$_scope") 7>"$DATA_ROOT/oauth.lock" || return 1
     printf 'Spotify подключён. Токены сохранены в %s с правами только владельца файла.\n' "$AUTH_FILE"
 }
 
-like_current() {
-    check_enabled || { signal_tts oauth; return 1; }
-    get_access_token || { signal_tts oauth; return 1; }
-
-    # Prefer the account's actual current item. This also works when playback is
-    # controlled remotely and the local Soloist player has no current item.
+resolve_current_track() {
     _current_scope=$(read_auth_value scope)
-    _remote_uri=
     _current_status=
+    _uri=
     case " $_current_scope " in
         *' user-read-currently-playing '*)
             if api_request -G 'https://api.spotify.com/v1/me/player/currently-playing'; then
-                _current_status=$HTTP_STATUS
-                _remote_uri=$(SOLOIST_CURRENT_TRACK=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE" 2>/dev/null || true)
-            else
-                _current_status=$HTTP_STATUS
+                _uri=$(SOLOIST_CURRENT_TRACK=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE" 2>/dev/null) || _uri=
             fi
+            _current_status=$HTTP_STATUS
             ;;
     esac
+    if [ -n "$_uri" ]; then
+        _source=spotify-account
+        return 0
+    fi
 
-    _now_json=$(request_cli now --json 2>/dev/null) || _now_json=
-    _local_uri=$(printf '%s\n' "$_now_json" | SOLOIST_CURRENT_TRACK=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" 2>/dev/null || true)
-    case "$_remote_uri" in
-        spotify:track:??????????????????????) _uri=$_remote_uri; _source=spotify-account ;;
-        *)
-            case "$_local_uri" in
-                spotify:track:??????????????????????) _uri=$_local_uri; _source=soloist ;;
-                *)
-                    case " $_current_scope " in
-                        *' user-read-currently-playing '*)
-                            case "$_current_status" in
-                                401|403) signal_tts oauth; echo 'Spotify не разрешил чтение текущего трека. Запустите soloist auth заново.' >&2; return 1;;
-                                429) signal_tts limit; return 1;;
-                                000) signal_tts net; return 1;;
-                            esac
-                            ;;
-                        *) signal_tts oauth; echo 'Для чтения трека в режиме пульта выполните soloist auth заново.' >&2; return 1;;
-                    esac
-                    signal_tts notrack
-                    echo 'Сейчас не играет трек Spotify.' >&2
-                    return 1
-                    ;;
-            esac
-            ;;
+    # Remote requests require the account's item. An inactive local daemon
+    # may still report its last track after playback moved to another device.
+    if [ "$REMOTE_MODE" != 1 ]; then
+        _now_json=$(request_cli now --json 2>/dev/null) || _now_json=
+        _uri=$(printf '%s\n' "$_now_json" |
+            SOLOIST_CURRENT_TRACK=local LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" 2>/dev/null) || _uri=
+        if [ -n "$_uri" ]; then
+            _source=soloist
+            return 0
+        fi
+    fi
+
+    request_current || return 1
+    case "$_current_status" in
+        401|403) signal_tts oauth; echo 'Spotify не разрешил чтение текущего трека. Запустите soloist auth заново.' >&2;;
+        429) signal_tts limit;;
+        000|5??) signal_tts net;;
+        '') if [ "$REMOTE_MODE" = 1 ]; then
+                signal_tts oauth
+                echo 'Для чтения трека в режиме пульта выполните soloist auth заново.' >&2
+            else
+                signal_tts notrack
+            fi;;
+        *) signal_tts notrack;;
     esac
+    return 1
+}
+
+like_current() {
+    get_access_token || { signal_tts oauth; return 1; }
+    resolve_current_track || return 1
     request_current || return 0
     _track_id=${_uri#spotify:track:}
     if ! api_request -G --data-urlencode "uris=$_uri" 'https://api.spotify.com/v1/me/library/contains'; then
@@ -292,50 +300,8 @@ like_current() {
 }
 
 unlike_current() {
-    check_enabled || { signal_tts oauth; return 1; }
     get_access_token || { signal_tts oauth; return 1; }
-
-    # Use the Spotify account's active item for remote playback, with the local
-    # Soloist player as a fallback just like the save operation.
-    _current_scope=$(read_auth_value scope)
-    _remote_uri=
-    _current_status=
-    case " $_current_scope " in
-        *' user-read-currently-playing '*)
-            if api_request -G 'https://api.spotify.com/v1/me/player/currently-playing'; then
-                _current_status=$HTTP_STATUS
-                _remote_uri=$(SOLOIST_CURRENT_TRACK=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE" 2>/dev/null || true)
-            else
-                _current_status=$HTTP_STATUS
-            fi
-            ;;
-    esac
-
-    _now_json=$(request_cli now --json 2>/dev/null) || _now_json=
-    _local_uri=$(printf '%s\n' "$_now_json" | SOLOIST_CURRENT_TRACK=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" 2>/dev/null || true)
-    case "$_remote_uri" in
-        spotify:track:??????????????????????) _uri=$_remote_uri; _source=spotify-account ;;
-        *)
-            case "$_local_uri" in
-                spotify:track:??????????????????????) _uri=$_local_uri; _source=soloist ;;
-                *)
-                    case " $_current_scope " in
-                        *' user-read-currently-playing '*)
-                            case "$_current_status" in
-                                401|403) signal_tts oauth; echo 'Spotify не разрешил чтение текущего трека. Запустите soloist auth заново.' >&2; return 1;;
-                                429) signal_tts limit; return 1;;
-                                000) signal_tts net; return 1;;
-                            esac
-                            ;;
-                        *) signal_tts oauth; echo 'Для чтения трека в режиме пульта выполните soloist auth заново.' >&2; return 1;;
-                    esac
-                    signal_tts notrack
-                    echo 'Сейчас не играет трек Spotify.' >&2
-                    return 1
-                    ;;
-            esac
-            ;;
-    esac
+    resolve_current_track || return 1
     request_current || return 0
     _track_id=${_uri#spotify:track:}
     printf '[spotify-unlike] track=%s source=%s\n' "$_uri" "$_source" >&2
@@ -399,87 +365,41 @@ unlike_current() {
     printf 'Убран из любимых: %s\n' "$_uri"
 }
 
+play_liked_collection() {
+    # Connect can load the collection URI using the logged-in account. The
+    # profile ID identifies that collection even when another device is active.
+    api_request 'https://api.spotify.com/v1/me' || return 1
+    _profile_id=$(SOLOIST_PROFILE_ID=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE") || return 1
+    _collection="spotify:user:$_profile_id:collection"
+    _play_action=play
+    [ "$REMOTE_MODE" != 1 ] || _play_action=play-remote
+    request_current || return 1
+    dispatch_library "$_play_action" "$_collection" || return 1
+
+    # ctl acknowledges dispatch before Connect switches the playing context.
+    _poll=0
+    while [ "$_poll" -lt 8 ] && request_current; do
+        if _playback=$(request_cli now --json) &&
+            printf '%s\n' "$_playback" |
+                LC_ALL=C awk -v collection="$_collection" -f "$BASE_DIR/scripts/spotify-search.awk"; then
+            return 0
+        fi
+        _poll=$((_poll + 1))
+        sleep 0.25
+    done
+    return 1
+}
+
 play_liked() {
     get_access_token || { signal_tts oauth; return 1; }
-    PAGE_FILE="$DATA_ROOT/liked-page.$$"
-    _offset=0
-    _total=1
-    _started=0
-    _first_uri=
-    _first_skipped=0
-    while [ "$_offset" -lt "$_total" ]; do
-        request_current || return 0
-        # Ask Spotify to resolve relinked tracks for the token owner's market.
-        # The response may still contain unavailable/local items; the parser
-        # filters them before the Connect control request is made.
-        if ! api_request -G --data-urlencode 'limit=50' --data-urlencode "offset=$_offset" \
-            --data-urlencode 'market=from_token' \
-            'https://api.spotify.com/v1/me/tracks'; then
-            case "$HTTP_STATUS" in
-                401|403) signal_tts oauth;;
-                429) signal_tts limit;;
-                000) signal_tts net;;
-                *) signal_tts net;;
-            esac
-            return 1
-        fi
-        request_current || return 0
-        _page_total=$(json_string total "$RESP_FILE")
-        case "$_page_total" in ''|*[!0-9]*) signal_tts net; echo 'Не удалось разобрать любимые треки Spotify.' >&2; return 1;; esac
-        if [ "$_offset" -eq 0 ]; then
-            _total=$_page_total
-            if [ "$_total" -eq 0 ]; then
-                signal_tts noliked
-                echo 'В Spotify нет сохранённых треков.' >&2
-                return 1
-            fi
-        fi
-        SOLOIST_SAVED_TRACKS=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk" "$RESP_FILE" > "$PAGE_FILE" || {
-            signal_tts net; echo 'Spotify вернул список треков в неожиданном формате.' >&2; return 1;
-        }
-        chmod 600 "$PAGE_FILE" 2>/dev/null || true
-        if [ "$_started" = 0 ]; then
-            _first_uri=$(head -n 1 "$PAGE_FILE")
-            case "$_first_uri" in
-                spotify:track:??????????????????????) ;;
-                # This page contained only unavailable or local tracks.  Try
-                # the next page before declaring the whole library empty.
-                *) _offset=$((_offset + 50)); continue;;
-            esac
-            request_current || return 0
-            if [ "$REMOTE_MODE" = 1 ]; then
-                if ! dispatch_library play-remote "$_first_uri"; then
-                    printf '[spotify-library] Local playback dispatch failed (action=play-remote)\n' >> "$DATA_ROOT/spotify-library.log"
-                    signal_led err; signal_tts playerr; return 1
-                fi
-            else
-                if ! dispatch_library play "$_first_uri"; then
-                    printf '[spotify-library] Local playback dispatch failed (action=play)\n' >> "$DATA_ROOT/spotify-library.log"
-                    signal_led err; signal_tts playerr; return 1
-                fi
-            fi
-            signal_led play
-            _started=1
-        fi
-        while IFS= read -r _uri; do
-            if [ "$_first_skipped" = 0 ]; then
-                _first_skipped=1
-                continue
-            fi
-            request_current || return 0
-            case "$_uri" in spotify:track:??????????????????????) ;; *) continue;; esac
-            dispatch_library add-to-queue "$_uri" || { signal_led err; signal_tts queue; return 1; }
-        done < "$PAGE_FILE"
-        _offset=$((_offset + 50))
-    done
-    if [ "$_started" = 0 ]; then
-        signal_tts noliked
-        echo 'В Spotify нет доступных сохранённых треков.' >&2
-        return 1
+    if play_liked_collection; then
+        signal_led play
+        return 0
     fi
-    rm -f "$PAGE_FILE"
-    PAGE_FILE=
-    signal_led play
+    request_current || return 0
+    signal_tts playerr
+    signal_led err
+    return 1
 }
 
 signal_tts() {
@@ -495,30 +415,15 @@ signal_led() {
 }
 
 install_library_traps() {
-    trap 'request_cleanup; rm -f "$RESP_FILE" "$HEAD_FILE"; [ -z "$PAGE_FILE" ] || rm -f "$PAGE_FILE"' EXIT
+    trap 'request_cleanup; rm -f "$RESP_FILE" "$HEAD_FILE"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
 
 dispatch_library() {
-    _action=$1
-    _uri=${2:-}
     request_dispatch "$@"
     _dispatch_rc=$?
-    # Mini 2 sometimes rejects the preliminary `activate` while the device is
-    # already playing locally.  A direct URI play does not require that
-    # transition and restores the old saved-track path without changing an
-    # unrelated active device.  Keep the normal ordered request as the first
-    # attempt; this is deliberately a local-playback-only fallback.
-    if [ "$_dispatch_rc" != 0 ] && [ "$_action" = play ] && [ "${REMOTE_MODE:-0}" != 1 ] && [ -n "$_uri" ]; then
-        if request_current; then
-            printf '[spotify-library] Retrying saved track without activate: %s\n' "$_uri" >> "$DATA_ROOT/spotify-library.log"
-            request_cli play "$_uri" >/dev/null
-            _dispatch_rc=$?
-            [ "$_dispatch_rc" = 0 ] || request_report "$_action" fallback "$_dispatch_rc"
-        fi
-    fi
     install_library_traps
     return "$_dispatch_rc"
 }
@@ -539,17 +444,16 @@ case "${1:-}" in
         request_current || exit 0
         play_liked
         ;;
-    like-current)
+    like-current|unlike-current)
         load_request_state
         GENERATION="${2:-$(cat "$STATE_DIR/generation" 2>/dev/null)}"
+        case "${3:-}" in
+            0|1) REMOTE_MODE=$3;;
+            *) REMOTE_MODE=0
+               case "$(cat "$STATE_DIR/mode_state" 2>/dev/null)" in remote) REMOTE_MODE=1;; esac;;
+        esac
         request_current || exit 0
-        like_current
-        ;;
-    unlike-current)
-        load_request_state
-        GENERATION="${2:-$(cat "$STATE_DIR/generation" 2>/dev/null)}"
-        request_current || exit 0
-        unlike_current
+        if [ "$1" = like-current ]; then like_current; else unlike_current; fi
         ;;
     *)
         echo 'Использование: spotify-library.sh [auth|play-liked|like-current|unlike-current]' >&2

@@ -39,7 +39,7 @@ def run_bridge_tts_and_parser_tests() -> None:
     )
     tts_func = slice_between(
         QIPC_SRC,
-        "static int send_alice_tts(",
+        "static int wait_for_soloist_alsa_yield(",
         "static void trigger_alice_suppression(",
     )
     check_tts_fn = slice_between(
@@ -98,6 +98,11 @@ static int64_t yandex_music_handoff_ms = 0;
 #define VOICE_MODE_YANDEX  1
 #define VOICE_MODE_REMOTE  2
 #define VOICE_MODE_QUERY   3
+#define AUDIO_OWNER_SPOTIFY 1
+#define AUDIO_OWNER_QUASAR 0
+static void set_speaker_audio_owner(int);
+static int g_resume_spotify_after_tts, yandex_music_disabled, g_audio_owner_supported, g_speaker_audio_owner;
+static int sys_rename(const char *a,const char *b) {{ return rename(a,b); }}
 static int voice_mode = VOICE_MODE_SPOTIFY;
 static void persist_voice_mode(int mode) {{ (void)mode; }}
 static int playback_status = 0;

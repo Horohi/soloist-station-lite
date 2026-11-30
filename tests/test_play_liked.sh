@@ -24,33 +24,58 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-[ "$url" = https://api.spotify.com/v1/me/tracks ] || exit 1
-printf '%s\n' '{"total":2,"items":[{"track":{"name":"First","uri":"spotify:track:1111111111111111111111"}},{"track":{"name":"Next","uri":"spotify:track:2222222222222222222222"}}]}' > "$output"
+case "$url" in
+    https://api.spotify.com/v1/me)
+        [ "$LIBRARY_MODE" != unavailable ] || exit 1
+        printf '%s\n' '{"id":"account_123","account_id":"different-stable-id"}' > "$output";;
+    *) exit 1;;
+esac
 printf 200
 EOF
 cat > "$app/bin/soloist" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$CONTROLS"
+case "$*" in
+    *' play spotify:user:'*)
+        [ "$LIBRARY_MODE" != rejected ] || exit 3;;
+    *' now --json')
+        printf '%s\n' '{"status":"playing","item":{"uri":"spotify:track:1111111111111111111111"},"context":{"uri":"spotify:user:account_123:collection"}}';;
+esac
 EOF
 chmod +x "$app/bin/curl" "$app/bin/soloist"
 export CONTROLS="$tmp/controls"
 for mode in local remote; do
     set --
-    : > "$tmp/expected"
-    : > "$CONTROLS"
+    : > "$tmp/activation"
     if [ "$mode" = local ]; then
-        echo 'ctl -w 127.0.0.1:9090 activate' > "$tmp/expected"
+        echo 'ctl -w 127.0.0.1:9090 activate' > "$tmp/activation"
     else
         set -- --remote
     fi
+    LIBRARY_MODE=native
+    export LIBRARY_MODE
+    : > "$CONTROLS"
+    cp "$tmp/activation" "$tmp/expected"
     cat >> "$tmp/expected" <<'EOF'
-ctl -w 127.0.0.1:9090 play spotify:track:1111111111111111111111
-ctl -w 127.0.0.1:9090 add-to-queue spotify:track:2222222222222222222222
+ctl -w 127.0.0.1:9090 play spotify:user:account_123:collection
+ctl -w 127.0.0.1:9090 now --json
 EOF
-    sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки' || {
-        cat "$app/data/requests/control.log" >&2
-        exit 1
-    }
+    sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки'
     diff -u "$tmp/expected" "$CONTROLS"
-    echo "$mode: play and queue verified"
+    echo "$mode: native collection verified"
+
+    LIBRARY_MODE=unavailable
+    : > "$CONTROLS"
+    if sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки'; then exit 1; fi
+    [ ! -s "$CONTROLS" ]
+    [ "$(cat "$app/data/requests/tts")" = playerr ]
+
+    LIBRARY_MODE=rejected
+    : > "$CONTROLS"
+    cp "$tmp/activation" "$tmp/expected"
+    echo 'ctl -w 127.0.0.1:9090 play spotify:user:account_123:collection' >> "$tmp/expected"
+    if sh "$app/scripts/search_and_play.sh" "$@" 'включи любимые треки'; then exit 1; fi
+    diff -u "$tmp/expected" "$CONTROLS"
+    [ "$(cat "$app/data/requests/tts")" = playerr ]
+    echo "$mode: no tracks queued after profile or playback failure"
 done

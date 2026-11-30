@@ -199,22 +199,21 @@ static int send_alice_tts(int quasar_fd, const char *text) {
     set_ducking(1, tnow);
     set_alsa_yield(1, tnow);
 
-    int local_spotify_playing = voice_mode == VOICE_MODE_SPOTIFY && spotify_device_is_active &&
-                                (playback_status == 1 || playback_status == 3);
-    /* Hand the Mini 2 speaker to Quasar before TTS. Spotify keeps playing;
-     * its ALSA yield marker lets Quasar claim the PCM while the duck shim
-     * attenuates the underlying Spotify stream. */
-    int pause_spotify = local_spotify_playing && !g_audio_owner_supported;
-    if (pause_spotify) {
-        g_resume_spotify_after_tts = 1;
-        spotify_is_active = 0;
-        log_msg("[bridge] Pausing Spotify briefly for Alice TTS\n");
-        run_soloist_cmd("pause");
-    } else if (local_spotify_playing && g_audio_owner_supported) {
-        log_msg("[bridge] Keeping Spotify playing under Alice TTS ducking\n");
-    }
+    if (!g_audio_owner_supported) {
+        int alsa_released = 0;
+        for (int waited_ms = 20; waited_ms <= 400; waited_ms += 20) {
+            sys_msleep(20);
+            if (waited_ms >= 80 && sys_shmget(1024, 0, 0) == -2 /* ENOENT */) {
+                alsa_released = 1;
+                break;
+            }
+        }
+        if (!alsa_released) {
+            log_msg("[bridge] Alice TTS cancelled: ALSA SHM still present or inaccessible\n");
+            return -1;
+        }
 
-    if (!pause_spotify) {
+    } else {
         if (!wait_for_soloist_alsa_yield(1000)) {
             log_msg("[bridge] Spotify ALSA yield timed out; sending Alice TTS after guard handoff\n");
         } else {

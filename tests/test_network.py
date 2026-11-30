@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise Spotify proxy switching without changing host DNS or using a network."""
+import fcntl
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import time
@@ -165,12 +167,230 @@ fi
         assert 'SOLOIST_NETWORK_MODE="auto"' in (app / "spotify-network.conf").read_text()
         assert "37.221.93.141 api.spotify.com" in hosts.read_text()
 
-        # Verify dead default SNI candidates were pruned.
+        # Verify default SNI candidates match all 30 geohide-toggle servers.
         helper_src = HELPER.read_text()
-        assert "5.175.161.3 " not in helper_src and "37.221.93.141 " not in helper_src
-        assert "5.175.161.40" in helper_src and "193.233.112.67" in helper_src
+        cand_line = next(l for l in helper_src.splitlines() if l.startswith("CANDIDATES="))
+        candidates = cand_line.split(":-", 1)[1].rstrip('"}').split()
+        expected = [
+            "5.175.161.40", "107.175.76.134", "192.255.159.240", "192.255.159.241",
+            "192.3.233.253", "193.233.112.67", "193.233.112.88", "5.175.161.3",
+            "37.221.93.141", "37.221.93.128", "45.13.237.213", "31.25.239.132",
+            "143.20.64.192", "193.233.112.68", "159.194.200.33", "37.230.192.51",
+            "217.144.190.216", "109.120.187.249", "179.236.130.10", "179.236.130.11",
+            "91.218.247.249", "164.5.224.81", "179.254.166.171", "143.20.64.55",
+            "31.58.216.201", "91.108.243.78", "178.18.158.197", "153.80.200.170",
+            "45.15.184.29", "31.31.207.68",
+        ]
+        assert candidates == expected and len(set(candidates)) == 30, candidates
+
+        test_search_failover(tmp, fake_curl, legacy)
 
     print("PASS Spotify proxy selection preserves current, handles failures and protects custom hosts")
+
+
+def wait_until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+def wait_lock_free(lock_path, timeout=5.0):
+    if not lock_path.exists():
+        return True
+    with lock_path.open("a+") as handle:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                time.sleep(0.05)
+    return False
+
+
+def make_search_sandbox(root_dir, log_path, probe_curl):
+    (root_dir / "scripts").mkdir(parents=True)
+    (root_dir / "bin").mkdir()
+    for name in ("search_and_play.sh", "request_state.sh", "spotify-network.sh", "spotify-search.awk"):
+        shutil.copy2(ROOT / "scripts" / name, root_dir / "scripts" / name)
+    search_script = root_dir / "scripts/search_and_play.sh"
+    search_script.write_text(search_script.read_text().replace("/tmp/soloist-search.log", str(log_path)))
+
+    soloist_bin = root_dir / "bin/soloist"
+    soloist_bin.write_text("#!/bin/sh\necho 'logged in: yes'\n")
+    soloist_bin.chmod(0o755)
+
+    search_curl = root_dir / "bin/curl"
+    search_curl.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+args = sys.argv[1:]
+mode = pathlib.Path(os.environ["TEST_SEARCH_MODE"]).read_text().strip()
+headers_path = pathlib.Path(args[args.index("-D") + 1])
+body_path = pathlib.Path(args[args.index("-o") + 1])
+url = args[-1]
+if "api/token" in url:
+    headers_path.write_text("HTTP/1.1 200\\r\\n")
+    body_path.write_text('{"access_token":"fake-token","expires_in":3600}')
+    print("200", end="")
+    sys.exit(0)
+if mode == "transport":
+    sys.exit(28)
+if mode == "429":
+    headers_path.write_text("HTTP/1.1 429\\r\\nRetry-After: 1\\r\\n")
+    body_path.write_text('{"error":{"status":429}}')
+    print("429", end="")
+    sys.exit(0)
+headers_path.write_text(f"HTTP/1.1 {mode}\\r\\n")
+body_path.write_text(f'{{"error":{{"status":{mode}}}}}')
+print(mode, end="")
+''')
+    search_curl.chmod(0o755)
+
+
+def clean_yam_env(extra):
+    env = dict(os.environ)
+    for k in ("YAM_ROOT", "YAM_ETC", "YAM_VAR", "YAM_PKG", "YAM_RUN",
+              "SOLOIST_NET_CONF", "SOLOIST_NET_STATE", "SOLOIST_STATE_DIR",
+              "SOLOIST_NET_TRIGGER_COOLDOWN"):
+        env.pop(k, None)
+    env.update(extra)
+    return env
+
+
+def test_search_failover(tmp, fake_probe_curl, legacy):
+    app = tmp / "search-app"
+    search_log = tmp / "search.log"
+    make_search_sandbox(app, search_log, fake_probe_curl)
+    (app / "data").mkdir()
+    (app / "spotify_api.conf").write_text("SPOTIFY_CLIENT_ID=test-id\nSPOTIFY_CLIENT_SECRET=test-secret\n")
+    net_conf = app / "spotify-network.conf"
+    hosts = tmp / "search-hosts"
+    health = tmp / "search-health"
+    calls = tmp / "search-calls"
+    mode_file = tmp / "search-mode"
+    net_log = tmp / "search-net.log"
+    state_dir = app / "data/requests"
+
+    base_env = clean_yam_env({
+        "SOLOIST_HOSTS_FILE": str(hosts),
+        "SOLOIST_NET_CURL": str(fake_probe_curl),
+        "SOLOIST_NET_CANDIDATES": "5.175.161.40 37.221.93.141",
+        "SOLOIST_NET_LOG": str(net_log),
+        "TEST_HEALTH": str(health),
+        "TEST_CALLS": str(calls),
+        "TEST_SEARCH_MODE": str(mode_file),
+    })
+
+    # 1. Transport failure in auto mode runs check in background, does not block stdout or hold flock FDs.
+    hosts.write_text(legacy)
+    net_conf.write_text('SOLOIST_NETWORK_MODE="auto"\n')
+    health.write_text("37.221.93.141\n")
+    calls.write_text("")
+    mode_file.write_text("transport")
+    started = tmp / "search-started"
+    release = tmp / "search-release"
+    pause_env = {**base_env, "TEST_PAUSE_IP": "37.221.93.141", "TEST_STARTED": str(started), "TEST_RELEASE": str(release)}
+
+    t0 = time.monotonic()
+    res = subprocess.run(["sh", str(app / "scripts/search_and_play.sh"), "включи песню Test"],
+                         env=pause_env, text=True, capture_output=True, timeout=5)
+    elapsed = time.monotonic() - t0
+    assert res.returncode != 0 and elapsed < 2.0, f"search blocked or returned 0: rc={res.returncode}, elapsed={elapsed:.2f}s"
+    assert (state_dir / "tts").read_text().strip() == "net"
+    assert wait_until(started.exists, timeout=3.0), "background network check did not start"
+
+    # Locks 8 (control.lock) and 9 (api.lock) must be free while background check is still blocked.
+    for lock_name in ("control.lock", "api.lock"):
+        with (state_dir / lock_name).open("a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+    release.touch()
+    assert wait_until(lambda: "37.221.93.141 api.spotify.com" in hosts.read_text(), timeout=5.0), hosts.read_text()
+    assert wait_lock_free(app / "data/spotify-network.lock"), "network lock did not clear"
+    assert "Selected Spotify proxy 37.221.93.141" in net_log.read_text()
+
+    # 2. Immediate repeat within default 30s cooldown must not respawn a probe.
+    calls.write_text("")
+    hosts.write_text(legacy)
+    res_cd = subprocess.run(["sh", str(app / "scripts/search_and_play.sh"), "включи песню Test"],
+                            env=base_env, text=True, capture_output=True, timeout=5)
+    assert res_cd.returncode != 0
+    time.sleep(0.3)
+    assert calls.read_text() == "", f"cooldown failed, calls={calls.read_text()!r}"
+    assert hosts.read_text() == legacy
+
+    # 3. HTTP 403 and 502 trigger failover when cooldown allows.
+    for code in ("403", "502"):
+        (state_dir / "net_check_at").unlink(missing_ok=True)
+        hosts.write_text(legacy)
+        calls.write_text("")
+        mode_file.write_text(code)
+        r = subprocess.run(["sh", str(app / "scripts/search_and_play.sh"), "включи песню Test"],
+                           env=base_env, text=True, capture_output=True, timeout=5)
+        assert r.returncode != 0
+        assert (state_dir / "tts").read_text().strip() == "net"
+        assert wait_until(lambda: "37.221.93.141 api.spotify.com" in hosts.read_text(), timeout=5.0), (code, hosts.read_text())
+        assert wait_lock_free(app / "data/spotify-network.lock")
+
+    # 4. Negative cases: mode=off, missing conf, HTTP 429, and HTTP 401 never trigger failover.
+    for neg_name, conf_state, search_mode in (
+        ("mode=off", "off", "transport"),
+        ("missing conf", None, "transport"),
+        ("http 429", "auto", "429"),
+        ("http 401", "auto", "401"),
+    ):
+        (state_dir / "net_check_at").unlink(missing_ok=True)
+        (state_dir / "cooldown").unlink(missing_ok=True)
+        (state_dir / "tts").unlink(missing_ok=True)
+        hosts.write_text(legacy)
+        calls.write_text("")
+        if conf_state is None:
+            net_conf.unlink(missing_ok=True)
+        else:
+            net_conf.write_text(f'SOLOIST_NETWORK_MODE="{conf_state}"\n')
+        mode_file.write_text(search_mode)
+        r = subprocess.run(["sh", str(app / "scripts/search_and_play.sh"), "включи песню Test"],
+                           env=base_env, text=True, capture_output=True, timeout=5)
+        assert r.returncode != 0, neg_name
+        time.sleep(0.3)
+        assert calls.read_text() == "", f"{neg_name} unexpectedly probed: {calls.read_text()!r}"
+        assert hosts.read_text() == legacy, neg_name
+        if search_mode == "429":
+            assert (state_dir / "tts").read_text().strip() == "limit"
+
+    # 5. YAM v2 layout auto-discovery (no SOLOIST_NET_CONF / SOLOIST_NET_STATE needed).
+    yam = tmp / "yam"
+    yam_share = yam / "share/horohi.soloist"
+    yam_etc = yam / "etc/horohi.soloist"
+    yam_var = yam / "var/horohi.soloist"
+    yam_etc.mkdir(parents=True)
+    yam_var.mkdir(parents=True)
+    make_search_sandbox(yam_share, tmp / "yam-search.log", fake_probe_curl)
+    (yam_etc / "spotify_api.conf").write_text("SPOTIFY_CLIENT_ID=test-id\nSPOTIFY_CLIENT_SECRET=test-secret\n")
+    (yam_etc / "spotify-network.conf").write_text('SOLOIST_NETWORK_MODE="auto"\n')
+    hosts.write_text(legacy)
+    calls.write_text("")
+    mode_file.write_text("transport")
+    yam_env = clean_yam_env({
+        "SOLOIST_HOSTS_FILE": str(hosts),
+        "SOLOIST_NET_CURL": str(fake_probe_curl),
+        "SOLOIST_NET_CANDIDATES": "5.175.161.40 37.221.93.141",
+        "SOLOIST_NET_LOG": str(tmp / "yam-net.log"),
+        "TEST_HEALTH": str(health),
+        "TEST_CALLS": str(calls),
+        "TEST_SEARCH_MODE": str(mode_file),
+    })
+    yr = subprocess.run(["sh", str(yam_share / "scripts/search_and_play.sh"), "включи песню Test"],
+                        env=yam_env, text=True, capture_output=True, timeout=5)
+    assert yr.returncode != 0
+    assert wait_until(lambda: "37.221.93.141 api.spotify.com" in hosts.read_text(), timeout=5.0), hosts.read_text()
+    assert wait_lock_free(yam_var / "spotify-network.lock")
+    assert (yam_var / "spotify-network.lock").exists()
 
 
 if __name__ == "__main__":

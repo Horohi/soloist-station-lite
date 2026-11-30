@@ -19,15 +19,6 @@ process_is_mediad() {
     esac
 }
 
-bridge_is_alive() {
-    _pids=$(pidof soloist-bridge 2>/dev/null || true)
-    for _pid in $_pids; do
-        case "$_pid" in ''|*[!0-9]*) continue ;; esac
-        [ "$(cat "/proc/$_pid/comm" 2>/dev/null || true)" = soloist-bridge ] && return 0
-    done
-    return 1
-}
-
 publish_quasar_ready() {
     [ -e "$READY_FILE" ] && return 0
     _pids=$(pidof maind 2>/dev/null || true)
@@ -50,12 +41,15 @@ publish_quasar_ready() {
 
 case "${1:-}" in
     watch) ;;
-    *) echo "Usage: $0 watch" >&2; exit 2 ;;
+    *) echo "Usage: $0 watch [bridge-pid-file]" >&2; exit 2 ;;
 esac
 
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    exit 0
-fi
+# A stopped guard may still be removing its lock while the new bridge starts.
+for _attempt in 1 2 3 4 5; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then break; fi
+    [ "$_attempt" != 5 ] || exit 0
+    sleep 0.2
+done
 echo "$$" > "$LOCK_DIR/pid"
 cleanup() {
     rm -f "$LOCK_DIR/pid" "$READY_FILE" "$READY_TMP"
@@ -64,13 +58,37 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
 
+bridge_is_running() {
+    case "${1:-}" in ''|0|*[!0-9]*) return 1;; esac
+    IFS= read -r comm 2>/dev/null < "/proc/$1/comm" && [ "$comm" = soloist-bridge ]
+}
+
+bridge_pid_file="${2:-}"
+bridge_pid=
+for _attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -r "$bridge_pid_file" ]; then
+        IFS= read -r bridge_pid < "$bridge_pid_file" || bridge_pid=
+    fi
+    if bridge_is_running "$bridge_pid"; then break; fi
+    # Older standalone launchers do not always write a PID file.
+    for bridge_pid in $(pidof soloist-bridge 2>/dev/null || true); do
+        if bridge_is_running "$bridge_pid"; then break 2; fi
+    done
+    sleep 0.5
+done
+if ! bridge_is_running "$bridge_pid"; then
+    echo "[audio-owner] Bridge did not start in time" >&2
+    exit 1
+fi
+
 echo "[audio-owner] Mini 2 mode-aware audio handoff started"
 _last_owner=
-while bridge_is_alive; do
-    _owner=$(cat "$STATE_FILE" 2>/dev/null || true)
+while bridge_is_running "$bridge_pid"; do
+    _owner=
+    [ ! -r "$STATE_FILE" ] || IFS= read -r _owner < "$STATE_FILE" || true
 
     if [ "$_owner" = spotify ] && [ ! -e "$YIELD_FILE" ]; then
-        rm -f "$READY_FILE" "$READY_TMP"
+        [ ! -e "$READY_FILE" ] || rm -f "$READY_FILE"
         if [ "$_last_owner" != spotify ]; then
             echo "[audio-owner] Spotify owns the shared dmix speaker path"
         fi
@@ -82,7 +100,7 @@ while bridge_is_alive; do
         _last_owner=quasar
         publish_quasar_ready
     fi
-    sleep 0.1
+    sleep 0.5
 done
 
 echo "[audio-owner] Bridge stopped; handoff helper exiting"

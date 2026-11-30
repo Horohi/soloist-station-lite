@@ -23,6 +23,7 @@ FIX_PLUM_EXTVOL=0
 NEED_DUCK=0
 NEED_ALSA_PLUGINS=0
 FIX_CARD_NAME=0
+NEED_AUDIO_OWNER=0
 
 LEGACY_CARD='CARD_NAME=$(cat /proc/asound/cards 2>/dev/null | awk '\''/\[/{print $2; exit}'\'' || echo "default")'
 
@@ -37,6 +38,14 @@ grep -q 'ALSA_PLUGIN_DIR=' "$START" 2>/dev/null || NEED_ALSA_PLUGINS=1
 if grep -Fxq "$LEGACY_CARD" "$START" 2>/dev/null; then
     FIX_CARD_NAME=1
 fi
+case "$COMPAT" in
+    *station-mini2*)
+        if grep -Fq '/bin/soloist-bridge' "$START" &&
+           ! grep -Eq 'audio-owner\.sh[" ]+watch' "$START"; then
+            NEED_AUDIO_OWNER=1
+        fi
+        ;;
+esac
 
 HAS_NOHUP=0
 if grep -Eq '^nohup[[:space:]].*/bin/soloist([[:space:]]|$)' "$START" 2>/dev/null; then
@@ -51,7 +60,8 @@ if [ "$HAS_NOHUP" != 1 ]; then
 fi
 
 if [ "$NEED_YIELD" = 0 ] && [ "$NEED_EXTVOL" = 0 ] && [ "$FIX_PLUM_EXTVOL" = 0 ] &&
-   [ "$NEED_DUCK" = 0 ] && [ "$NEED_ALSA_PLUGINS" = 0 ] && [ "$FIX_CARD_NAME" = 0 ]; then
+   [ "$NEED_DUCK" = 0 ] && [ "$NEED_ALSA_PLUGINS" = 0 ] && [ "$FIX_CARD_NAME" = 0 ] &&
+   [ "$NEED_AUDIO_OWNER" = 0 ]; then
     exit 0
 fi
 
@@ -115,6 +125,15 @@ END {
     }
 }
 ' "$START" > "$TMP_START"
+
+if [ "$NEED_AUDIO_OWNER" = 1 ]; then
+    cat >> "$TMP_START" << EOF
+
+if [ -x "$INSTALL_DIR/scripts/audio-owner.sh" ]; then
+    /bin/sh "$INSTALL_DIR/scripts/audio-owner.sh" watch "$INSTALL_DIR/data/bridge.pid" >/tmp/soloist-audio-owner.log 2>&1 &
+fi
+EOF
+fi
 
 sh -n "$TMP_START"
 chmod 700 "$TMP_START"

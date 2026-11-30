@@ -202,7 +202,7 @@ cmd_status() {
         remote) printf "  Режим голоса:   ${CYAN}Пульт (управление активным устройством)${NC}\n" ;;
         *)      printf "  Режим голоса:   ${GREEN}Спотифай (на колонке)${NC}\n" ;;
     esac
-    if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
+    if yandex_music_is_disabled; then
         printf "  Яндекс Музыка:  ${YELLOW}голосовой режим заблокирован настройкой${NC}\n"
     fi
 
@@ -234,24 +234,7 @@ cmd_status() {
             if [ -z "$_OAUTH_REFRESH" ]; then
                 printf "  Вход: ${YELLOW}не выполнен${NC} — запустите soloist auth\n"
             else
-                _OAUTH_ISSUED=$(sed -n 's/^authorized_at=//p' "$_OAUTH_FILE" 2>/dev/null | head -n 1)
-                case "$_OAUTH_ISSUED" in ''|*[!0-9]*) _OAUTH_ISSUED=0;; esac
-                _OAUTH_NOW=$(date +%s 2>/dev/null || echo 0)
-                case "$_OAUTH_NOW" in ''|*[!0-9]*) _OAUTH_NOW=0;; esac
-                if [ "$_OAUTH_ISSUED" -gt 0 ] && [ "$_OAUTH_NOW" -gt 0 ] &&
-                   [ "$_OAUTH_ISSUED" -le "$((_OAUTH_NOW + 300))" ]; then
-                    _OAUTH_REMAINING=$((_OAUTH_ISSUED + 15552000 - _OAUTH_NOW))
-                    if [ "$_OAUTH_REMAINING" -gt 0 ]; then
-                        _OAUTH_DAYS=$((_OAUTH_REMAINING / 86400))
-                        _OAUTH_HOURS=$(((_OAUTH_REMAINING % 86400) / 3600))
-                        printf "  Вход: ${GREEN}выполнен${NC} (токен сохранён)\n"
-                        printf "  До повторной авторизации: примерно %s дн. %s ч.\n" "$_OAUTH_DAYS" "$_OAUTH_HOURS"
-                    else
-                        printf "  Вход: ${RED}срок авторизации истёк${NC} — запустите soloist auth\n"
-                    fi
-                else
-                    printf "  Вход: ${YELLOW}токен сохранён, срок неизвестен${NC} — запустите soloist auth\n"
-                fi
+                printf "  Вход: ${GREEN}токен сохранён${NC}\n"
             fi
             ;;
         *)
@@ -344,7 +327,7 @@ doctor_events() {
         /^\[bridge\] Action: ENQUEUE TRACK / {print "voice_enqueue"}
         /^\[bridge\] Action: RESTART TRACK \(seek 0\)$/ {print "voice_restart"}
         /^\[bridge\] (Voice command triggered:|Action: SEARCH & PLAY query=)/ {print "voice_activity"}
-        /^\[search\] (Playlist name not found or ambiguous|No usable match); playback unchanged$/ {print "catalog_no_match"}
+        /^\[search\] (Playlist name not found( or ambiguous)?|No usable match); playback unchanged$/ {print "catalog_no_match"}
         /^\[search\] Cannot filter explicit tracks in a (playlist context|album or artist context); playback unchanged$/ {print "catalog_censorship"}
         /^\[search\] HTTP transport failed; playback unchanged$/ {print "spotify_transport_failed"}
         /^\[search\] HTTP [1-5][0-9][0-9]; playback unchanged$/ {print "spotify_http_" substr($3, 1, 3)}
@@ -526,13 +509,18 @@ cmd_doctor() {
     printf 'Recent diagnostic events:\n%s\n' "${events:-none}"
 }
 
+yandex_music_is_disabled() (
+    [ -r "$CONF_DIR/spotify_api.conf" ] || exit 1
+    . "$CONF_DIR/spotify_api.conf"
+    case "$(printf '%s' "${DISABLE_YANDEX_MUSIC:-off}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+        on|1|true|yes) exit 0;;
+        *) exit 1;;
+    esac
+)
+
 read_voice_mode_state() {
     _mode_state_f="$DATA_ROOT/requests/mode_state"
     _raw_mode=""
-    if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
-        printf 'spotify\n'
-        return
-    fi
     if [ -f "$_mode_state_f" ]; then
         _raw_mode=$(LC_ALL=C tr -cd 'A-Za-z' < "$_mode_state_f" 2>/dev/null || true)
     fi
@@ -543,7 +531,8 @@ read_voice_mode_state() {
     fi
     _raw_mode=$(printf '%s' "$_raw_mode" | LC_ALL=C tr '[:upper:]' '[:lower:]')
     case "$_raw_mode" in
-        yandex|alice|off|passive) printf 'yandex\n' ;;
+        yandex|alice|off|passive)
+            if yandex_music_is_disabled; then printf 'spotify\n'; else printf 'yandex\n'; fi ;;
         remote|pult|control)      printf 'remote\n' ;;
         *)                        printf 'spotify\n' ;;
     esac
@@ -564,7 +553,7 @@ cmd_mode() {
             printf "${GREEN}Режим Спотифай: поиск и управление воспроизводятся на колонке.${NC}\n"
             ;;
         yandex|alice|off|passive)
-            if grep -q "^DISABLE_YANDEX_MUSIC='on'$" "$CONF_DIR/spotify_api.conf" 2>/dev/null; then
+            if yandex_music_is_disabled; then
                 printf "Яндекс Музыка отключена в soloist setup; переключение режима заблокировано.\n" >&2
                 return 1
             fi
@@ -1186,7 +1175,7 @@ cmd_setup() {
     printf "${BOLD}4. Любимые треки Spotify${NC}\n"
     printf "   Выберите один способ работы с любимыми треками:\n"
     printf "   1. Плейлист — без OAuth аккаунта. Создайте отдельный плейлист и вставьте ссылку.\n"
-    printf "   2. Авторизация — запуск и очередь любимых треков, голосовые лайки.\n"
+    printf "   2. Авторизация — запуск коллекции любимых треков, голосовые лайки.\n"
     printf "      OAuth нужен, потому что ключ Web API для поиска не даёт доступа к вашей библиотеке.\n"
     case "$CURR_OAUTH_ENABLED" in 1|on|yes|true) _liked_default=2;; *) _liked_default=1;; esac
     while true; do
@@ -1229,8 +1218,8 @@ cmd_setup() {
             NEW_CSECRET="$_oauth_secret"
         fi
         NEW_FAV=""
-        printf "   Алиса сможет запускать очередь любимых треков и добавлять текущие треки в библиотеку.\n"
-        printf "   Spotify запросит чтение библиотеки для очереди и изменение библиотеки для лайков.\n"
+        printf "   Алиса сможет запускать коллекцию любимых треков и добавлять текущие треки в библиотеку.\n"
+        printf "   Spotify запросит чтение библиотеки для воспроизведения и изменение библиотеки для лайков.\n"
         _auth_current_valid=0
         _auth_needs_login=0
         if [ -s "$DATA_ROOT/spotify_oauth.conf" ] &&
@@ -1293,7 +1282,7 @@ EOF
             _read_ok=1
             IFS= read -r _in_fav || _read_ok=0
             _in_fav=$(trim_ws "${_in_fav:-}")
-            if [ -z "$_in_fav" ] && [ -n "$CURR_FAV" ]; then
+            if [ -z "$_in_fav" ]; then
                 break
             elif _norm=$(normalize_favorites_uri "$_in_fav"); then
                 NEW_FAV="$_norm"

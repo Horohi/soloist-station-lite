@@ -172,7 +172,7 @@ mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib64" "$INSTALL_DIR/scripts" "$INSTAL
 # 8. Copy files
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PACKAGE_VERSION=$(sed -n '1{s/^v//p;}' "$SCRIPT_DIR/version" 2>/dev/null || true)
-case "$PACKAGE_VERSION" in ''|*[!0-9.]*) PACKAGE_VERSION="1.7.4";; esac
+case "$PACKAGE_VERSION" in ''|*[!0-9.]*) PACKAGE_VERSION="1.5.0";; esac
 echo "Копирование бинарников и библиотек..."
 cp -f "$SCRIPT_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist"
 if [ -f "$SCRIPT_DIR/bin/soloist-bridge" ]; then
@@ -199,7 +199,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-network.sh spotify-search.awk spotify-library.sh; do
+for helper in audio-owner.sh control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-network.sh spotify-search.awk spotify-library.sh; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -398,6 +398,10 @@ if [ -x /data/opt/soloist/bin/soloist-bridge ]; then
     /sbin/start-stop-daemon -S -b -m -p /data/opt/soloist/data/bridge.pid -a /bin/sh -- -c "exec /data/opt/soloist/bin/soloist-bridge >> /tmp/soloist-bridge.log 2>&1" || /usr/bin/setsid /data/opt/soloist/bin/soloist-bridge > /tmp/soloist-bridge.log 2>&1 < /dev/null &
     echo "Soloist Bridge (Fast Control + Full Search) started, PID=\$(cat /data/opt/soloist/data/bridge.pid 2>/dev/null)"
 fi
+
+case "$DT_COMPAT" in
+    *station-mini2*) /bin/sh /data/opt/soloist/scripts/audio-owner.sh watch /data/opt/soloist/data/bridge.pid >/tmp/soloist-audio-owner.log 2>&1 & ;;
+esac
 
 # Activation & RAM cache guard
 /bin/sh /data/opt/soloist/scripts/soloist-ram-guard.sh /data/opt/soloist &

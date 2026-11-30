@@ -12,7 +12,7 @@ production = source[source.index("static int quasar_uses_f252 = -1;"):source.ind
 production += text_hdr[text_hdr.index("static int mem_equal"):text_hdr.index("/* Word-boundary helpers.")]
 production += text_hdr[text_hdr.index("static void append_artist_name"):text_hdr.index("#endif")]
 production += vol_hdr[vol_hdr.index("static int quasar_vol = -1;"):vol_hdr.index("#endif")]
-production += source[source.index("static int is_yam_mode = 0;"):source.index("static void handle_voice_recognition")]
+production += source[source.index("static int is_yam_mode = 0;"):source.index("static int apply_voice_mode")]
 loop_start = source.index("    while (1) {", source.index("void _start")) + len("    while (1) {")
 loop_prologue = source[loop_start:source.index("        int64_t now = now_ms();", loop_start)]
 if "service_controllers" not in production:
@@ -39,6 +39,7 @@ static int sys_open(const char *p,int f,int m) {return open(p,f,m);}
 static long sys_read(int f,void *b,unsigned long n) {long r=read(f,b,n);return r<0?-errno:r;}
 static long sys_write(int f,const void *b,unsigned long n) {return write(f,b,n);}
 static int sys_close(int f) {return close(f);}
+static int sys_unlink(const char *p) {return unlink(p);}
 static int sys_rename(const char *a,const char *b) {return rename(a,b);}
 static int sys_mkdir(const char *p,int m) {return mkdir(p,m);}
 static int sys_signal_default(int s) {return signal(s,SIG_DFL)==SIG_ERR?-1:0;}

@@ -159,11 +159,21 @@ static int send_alice_tts(int fd, const char *s) {
 static const char *get_censor_path(void) { return "/tmp/unused"; }
 static int censor_on_calls, censor_off_calls;
 static int sys_open(const char *p, int f, int m) { (void)p; (void)f; (void)m; censor_on_calls++; return -1; }
+static int sys_rename(const char *a, const char *b) { (void)a; (void)b; return -1; }
 static void sys_close(int fd) { (void)fd; }
 static int sys_unlink(const char *p) { (void)p; censor_off_calls++; return 0; }
 static long sys_write(int fd, const void *b, unsigned long n) { (void)fd; (void)b; return n; }
 static int touch_down_start, touch_is_down;
 static int64_t touch_down_time, last_touch_release_time, cancel_alice_until_ms;
+static int native_pause_calls;
+static void send_playback_pause(int fd) { (void)fd; native_pause_calls++; }
+static uint8_t quasar_io_buf[128], test_io_frame[13];
+static unsigned long quasar_io_buf_pos;
+static long sys_read(int fd, void *dst, unsigned long n) {
+    (void)fd; (void)n;
+    memcpy(dst, test_io_frame, sizeof(test_io_frame));
+    return sizeof(test_io_frame);
+}
 #define LED_FX_NONE   0
 #define LED_FX_PLAY   1
 #define LED_FX_NEXT   2
@@ -192,6 +202,7 @@ media_production = (
     + section("static void handle_soloist_ws_json", "#ifdef __aarch64__\nstatic void set_led_visualizer_impl")
 )
 media_production += "\n" + section("static int is_web_or_culinary_intent", "/* =========================================================================")
+media_production += "\n" + section("static int spotify_handles_media_buttons", "static int connect_local_tcp")
 input_start = source.index("                            int is_play_pause_key =")
 input_end = source.index("\n                        }\n                    } else if (pfd[p_idx].revents", input_start)
 media_production += '''
@@ -213,11 +224,22 @@ static void clear_calls(void) {
 }
 static void reset_media(void) {
     spotify_is_active = spotify_device_is_active = yandex_music_active = playback_status = 0;
+    yandex_music_disabled = native_pause_calls = 0;
     yandex_music_handoff_ms = 0;
+    media_button_activity_ms = cancel_alice_until_ms = 0;
+    native_media_started = 0;
+    quasar_io_buf_pos = 0;
     voice_mode = VOICE_MODE_SPOTIFY;
     touch_down_start = touch_is_down = 0; last_touch_release_time = 0;
     censor_on_calls = censor_off_calls = 0;
     clear_calls();
+}
+static void report_quasar_playing(void) {
+    // Framed IOEvent -> AppState -> AudioClientEvent (PLAYING).
+    const uint8_t playing[] = {9, 0, 0, 0, 0xaa, 0x05, 6, 0x2a, 4, 0x32, 2, 0x10, 2};
+    memcpy(test_io_frame, playing, sizeof(playing));
+    int fd = 1;
+    handle_quasar_io_stream(&fd, 0, 1);
 }
 static unsigned long pb_vi(uint8_t *b, uint64_t n) {
     unsigned long p = 0; do { b[p] = (uint8_t)(n & 127); n >>= 7; if (n) b[p] |= 128; p++; } while (n); return p;
@@ -330,6 +352,47 @@ int main(void) {
     input(164, 1); input(164, 0);
     check(command_calls == 1 && !strcmp(command, "pause") && suppressed_calls == 2 && spotify_is_active == 0,
           "hardware pause retains optimistic reset");
+
+    const int spotify_button_modes[] = {VOICE_MODE_SPOTIFY, VOICE_MODE_REMOTE};
+    for (unsigned i = 0; i < sizeof(spotify_button_modes) / sizeof(spotify_button_modes[0]); i++) {
+        int mode = spotify_button_modes[i];
+        reset_media(); voice_mode = mode; playback_status = 2;
+        input(0x246, 1);
+        handle_native_media_state(2, 0, mock_now);
+        input(0x246, 0);
+        handle_native_media_state(2, 0, mock_now);
+        check(native_pause_calls == 2 && !yandex_music_active && command_calls == 1 &&
+              !strcmp(command, mode == VOICE_MODE_REMOTE ? "play-remote" : "play"),
+              "touch keeps Spotify in control if Quasar also tries to start playback");
+    }
+
+    reset_media(); voice_mode = VOICE_MODE_YANDEX;
+    input(0x246, 1); input(0x246, 0);
+    check(passed_to_alice() && media_button_activity_ms == 0,
+          "touch is left to Alice in Yandex mode when there is no local Spotify cast");
+
+    reset_media(); yandex_music_active = 1;
+    handle_native_media_state(0, 0, mock_now);
+    input(0x246, 1); input(0x246, 0);
+    check(passed_to_alice(), "idle update before native playback starts preserves the requested handoff");
+    for (unsigned i = 0; i < sizeof(spotify_button_modes) / sizeof(spotify_button_modes[0]); i++) {
+        reset_media(); voice_mode = spotify_button_modes[i]; playback_status = 2;
+        handle_native_media_state(2, 0, mock_now);
+        handle_native_media_state(1, 0, mock_now);
+        input(0x246, 1); input(0x246, 0);
+        check(yandex_music_active && passed_to_alice(), "touch still controls paused native playback");
+        handle_native_media_state(0, 0, mock_now);
+        input(0x246, 1); input(0x246, 0);
+        check(!yandex_music_active && command_calls == 1 &&
+              !strcmp(command, i ? "play-remote" : "play"),
+              "touch returns to Spotify after a temporary native handoff stops");
+    }
+
+    reset_media();
+    input(0x246, 1); mock_now += 800; input(0x246, 0);
+    handle_native_media_state(2, 0, mock_now);
+    check(command_calls == 0 && yandex_music_active && !native_pause_calls && !cancel_alice_until_ms,
+          "touch hold clears the Spotify guard for native Alice");
     cache_calls = 0; handle_soloist_ws_json("{\"status\":\"stopped\"}");
     check(playback_status == 0 && spotify_is_active == 0 && cache_calls == 1 && last_cache_clean_ms == mock_now,
           "stopped WS retains full cache cleanup");
@@ -341,7 +404,7 @@ int main(void) {
     check(yandex_music_active == 1 && spotify_is_active == 0 && command_calls == 1 &&
           !strcmp(command, "deactivate") && suppressed_calls == 0,
           "active paused Spotify deactivates cleanly when switching to Yandex Music");
-    const char *ym_pass[] = {"дальше", "назад", "перемешай", "повторяй", "что играет"};
+    const char *ym_pass[] = {"дальше", "назад", "пауза", "стоп", "перемешай", "повторяй", "что играет"};
     for (unsigned i = 0; i < sizeof(ym_pass) / sizeof(ym_pass[0]); i++) {
         clear_calls(); voice(ym_pass[i]);
         check(passed_to_alice(), "active Yandex Music passes media/info command to Alice");
@@ -353,6 +416,28 @@ int main(void) {
     mock_now += 6000;
     handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
     check(yandex_music_active == 0, "WS playing after 5s handoff grace reclaims Spotify ownership");
+
+    for (int disabled = 0; disabled <= 1; disabled++) {
+        reset_media(); yandex_music_disabled = disabled;
+        handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+        report_quasar_playing();
+        check(disabled ? (!yandex_music_active && spotify_is_active && command_calls == 0)
+                       : (yandex_music_active && native_media_started && !spotify_is_active &&
+                          command_calls == 1 && !strcmp(command, "deactivate") && !suppressed_calls),
+              "IOHub native playback transfers control only when Yandex Music is allowed");
+        if (!disabled) {
+            clear_calls(); mock_now += 6000;
+            handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+            voice("дальше");
+            check(yandex_music_active && !spotify_is_active && passed_to_alice(),
+                  "late Spotify status cannot steal NEXT from confirmed native playback");
+            handle_soloist_ws_json("{\"is_active\":false}");
+            handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+            voice("дальше");
+            check(!yandex_music_active && command_calls == 1 && !strcmp(command, "next"),
+                  "manual Spotify Connect transfer restores Spotify controls");
+        }
+    }
 
     reset_media();
     handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
@@ -370,6 +455,28 @@ int main(void) {
           !strcmp(command, "deactivate") && suppressed_calls == 0,
           "Yandex playlist handoff deactivates playing Spotify without suppressing Alice");
 
+    const char *blocked_yandex[] = {"включи яндекс музыку", "включи мою волну",
+                                   "включи плейлист утренний в яндекс музыке",
+                                   "включи трек Кукушка в яндекс.музыке"};
+    for (unsigned i = 0; i < sizeof(blocked_yandex) / sizeof(blocked_yandex[0]); i++) {
+        reset_media(); yandex_music_disabled = 1;
+        handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+        voice(blocked_yandex[i]);
+        check(!yandex_music_active && spotify_is_active && command_calls == 0 && search_calls == 0 &&
+              suppressed_calls == 1 && tts_calls == 1 && strstr(last_tts, "отключена"),
+              "blocked Yandex request explains the setting without sending a Spotify search");
+    }
+    reset_media(); yandex_music_disabled = 1;
+    voice("включи радио по треку Кукушка");
+    check(search_calls == 1 && command_calls == 0 && tts_calls == 0,
+          "Spotify radio remains available when Yandex Music is disabled");
+    clear_calls();
+    voice("включи песню Моя волна");
+    check(search_calls == 1 && command_calls == 0 && tts_calls == 0,
+          "explicit Spotify title containing a Yandex alias remains a search");
+
+    reset_media();
+    voice("включи плейлист утренний в яндекс музыке");
     clear_calls(); voice("включи музыку");
     check(yandex_music_active == 0 && resume_calls == 1 && suppressed_calls == 1,
           "explicit Spotify resume clears yandex_music_active");

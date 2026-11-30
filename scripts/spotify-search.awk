@@ -11,7 +11,16 @@ END {
     skip_space()
     if (!root || pos <= length(json) || !is_object(root) || member(root, "error")) exit 2
 
-    if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "1") {
+    if (ENVIRON["SOLOIST_PROFILE_ID"] == "1") {
+        id = field(root, "id")
+        if (id !~ /^[A-Za-z0-9._-]+$/ || length(id) > 100) exit 1
+        print id
+        exit 0
+    }
+
+    if (ENVIRON["SOLOIST_CURRENT_TRACK"] != "") {
+        if (ENVIRON["SOLOIST_CURRENT_TRACK"] == "local" &&
+            (!flag_is(root, "is_active", "true") || field(root, "status") == "stopped")) exit 1
         item = member(root, "item")
         uri = field(item, "uri")
         item_type = field(item, "type")
@@ -28,24 +37,6 @@ END {
         uri = field(member(root, "item"), "uri")
         if (field(member(root, "context"), "uri") != collection ||
             uri !~ /^spotify:track:[A-Za-z0-9]+$/ || length(uri) != length("spotify:track:") + 22) exit 1
-        exit 0
-    }
-
-    if (ENVIRON["SOLOIST_SAVED_TRACKS"] == "1") {
-        items = member(root, "items")
-        if (!is_array(items)) exit 2
-        for (i = items + 1; i < after[items]; i = after[i]) {
-            track = member(i, "track")
-            uri = field(track, "uri")
-            name = field(track, "name")
-            # A saved item can remain in the library after Spotify makes it
-            # unavailable in the account's market.  Sending such a URI to the
-            # Connect player makes its ctl endpoint reject the whole request.
-            if (flag_is(track, "is_playable", "false") || flag_is(track, "is_local", "true") ||
-                uri !~ /^spotify:track:[A-Za-z0-9]+$/ ||
-                length(uri) != length("spotify:track:") + 22 || name == "") continue
-            print uri
-        }
         exit 0
     }
 
@@ -576,7 +567,7 @@ function score_track(item, raw_title, track_idx,
     return allow_generic ? 1 : 0
 }
 
-function select_item(root, item_type,    items, i, idx, uri, raw_name, score, base, corr, best_score, best_base, best_corr, best) {
+function select_item(root, item_type,    items, i, idx, uri, raw_name, name, score, base, corr, best_score, best_base, best_corr, best) {
     sel_best_score = 0
     sel_best_base = 0
     sel_best_corr = 0
@@ -590,13 +581,15 @@ function select_item(root, item_type,    items, i, idx, uri, raw_name, score, ba
         if (flag_is(i, "is_playable", "false") || flag_is(i, "is_local", "true")) continue
         if (item_type == "track" && censor && !flag_is(i, "explicit", "false")) continue
         raw_name = field(i, "name")
-        if (normalize(raw_name) == "") continue
+        name = normalize(raw_name)
+        if (name == "") continue
         if (item_type == "playlist") {
-            # A fuzzy hit or two different playlists with the same name is unsafe to autoplay.
-            if (normalize(raw_name) != query || length(uri) != length("spotify:playlist:") + 22) continue
+            if (length(uri) != length("spotify:playlist:") + 22) continue
             if (flag_is(i, "public", "false")) continue
-            if (best != "" && uri != best) return ""
-            best = uri
+            # Preserve Spotify's result order for equal names, but prefer a
+            # full title to a match with an added subtitle or year.
+            if (name == query) return uri
+            if (best == "" && index(name, query " ") == 1) best = uri
             continue
         }
         corr = 0

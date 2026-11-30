@@ -1,5 +1,5 @@
 name: horohi/soloist
-version: 1.7.4
+version: 1.5.0
 license: MIT
 description: Spotify Connect with Alice voice control, media buttons, ALSA ducking, and adaptive LED equalizer for Yandex Station
 homepage: https://github.com/Horohi/soloist-station-lite
@@ -17,6 +17,7 @@ targets:
   - yandexstation_2
   - orion
 files:
+  bin/soloist: scripts/soloist-cli
   bin/soloist-postinstall: scripts/yam-postinstall.sh
   share/horohi.soloist/bin/soloist: bin/soloist
   share/horohi.soloist/bin/soloist-bridge: bin/soloist-bridge

@@ -223,18 +223,24 @@ label='named playlist uses a single exact public match and requests only playlis
 check sh -c 'grep -q "play spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA$" "$TEST/controls" &&
     grep -q -- "--data-urlencode type=playlist --data-urlencode limit=10" "$TEST/calls"'
 
-for mode in ambiguous no-exact; do
+for mode in same-name subtitle; do
     reset
     echo catalog > "$TEST/mode"
     case "$mode" in
-        ambiguous) title='Вечерний джаз' ;;
-        no-exact) title='Вечерний джаз и блюз' ;;
+        same-name) title='Вечерний джаз' ;;
+        subtitle) title='Вечерний джаз и блюз' ;;
     esac
     printf '%s\n' '{"playlists":{"items":[{"name":"'"$title"'","uri":"spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA"},{"name":"'"$title"'","uri":"spotify:playlist:BBBBBBBBBBBBBBBBBBBBBB"}]},"tracks":{"items":[{"name":"Вечерний джаз","uri":"spotify:track:OTHER"}]}}' > "$TEST/catalog.json"
     sh "$SEARCH" 'включи плейлист Вечерний джаз' || true
-    label="$mode playlist does not change playback or fall back to another type"
-    check sh -c '[ ! -s "$TEST/controls" ] && [ "$(grep -c "api.spotify.com/v1/search" "$TEST/calls")" = 1 ]'
+    label="$mode playlist uses the first ranked match of its type"
+    check sh -c 'grep -q "play spotify:playlist:AAAAAAAAAAAAAAAAAAAAAA$" "$TEST/controls" &&
+        [ "$(grep -c "api.spotify.com/v1/search" "$TEST/calls")" = 1 ]'
 done
+
+reset
+sh "$SEARCH" 'включи плейлист daylist' || true
+label='daylist starts the personalized Spotify context without a catalog search'
+check sh -c 'grep -q "play spotify:playlist:37i9dQZF1EP6YuccBxUcC1$" "$TEST/controls" && [ ! -s "$TEST/calls" ]'
 
 reset
 touch "$TEST/app/data/censorship"
@@ -252,6 +258,17 @@ for action in pause next prev toggle; do
     wait "$older" || true
     label="$action invalidates an in-flight search"; check sh -c '! grep -q "play spotify:" "$TEST/controls" 2>/dev/null'
 done
+reset
+control play-handoff & older=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -s "$TEST/app/data/requests/generation" ] && break
+    sleep 0.05
+done
+control pause
+wait "$older"
+label='pause supersedes a pending audio handoff without waiting for its playback'
+check sh -c 'grep -q " pause$" "$TEST/controls" && ! grep -q " play$" "$TEST/controls"'
+
 for action in shuffle repeat; do
     reset
     touch "$TEST/delay"
