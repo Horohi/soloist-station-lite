@@ -1676,7 +1676,6 @@ static void check_mode_request(int quasar_fd) {
         if (parsed == VOICE_MODE_SPOTIFY) send_cancel_alice(quasar_fd);
         if (resume_after_switch) resume_spotify_after_yandex();
     }
-}
 
 static int spotify_handles_media_buttons(void) {
     return voice_mode == VOICE_MODE_SPOTIFY || voice_mode == VOICE_MODE_REMOTE;
