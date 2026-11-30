@@ -179,7 +179,16 @@ case "${1:-check}" in
         fi
         mkdir -p "$STATE_DIR" || exit 1
         exec 9>"$STATE_DIR/spotify-network.lock" || exit 1
-        flock -w 10 9 || { echo '[network] Network check is busy; retry disabling.' >&2; exit 1; }
+        # BusyBox flock supports -n but has no timeout option.
+        retries=10
+        until flock -n 9; do
+            if [ "$retries" -eq 0 ]; then
+                echo '[network] Network check is busy; retry disabling.' >&2
+                exit 1
+            fi
+            sleep 1
+            retries=$((retries - 1))
+        done
         write_hosts '' ;;
     *) echo 'Usage: spotify-network.sh {check|probe [IP]|current|recommend|status|off}' >&2; exit 2 ;;
 esac

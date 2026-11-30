@@ -93,9 +93,11 @@ cmd_help() {
     printf "  ${CYAN}restart${NC}      Перезапустить службу Spotify и мост управления\n"
     printf "  ${CYAN}start${NC}        Запустить службу\n"
     printf "  ${CYAN}stop${NC}         Остановить службу\n"
+    printf "  ${CYAN}platform${NC}     Показать ID платформы колонки для YAM\n"
     printf "  ${CYAN}logs${NC} [bridge] Показать логи в реальном времени (по умолч. soloist, 'bridge' — мост)\n\n"
     printf "${BOLD}Обслуживание и диск:${NC}\n"
     printf "  ${CYAN}update${NC} [--force]  Обновить Soloist до свежего релиза с GitHub в 1 команду\n"
+    printf "  ${CYAN}uninstall${NC}    Удалить Soloist с выбором, сохранить ли ключи и настройки\n"
     printf "  ${CYAN}clean${NC}        Очистить кэш, старые логи и мусор в /data/local/tmp\n"
     printf "  ${CYAN}version${NC}      Показать текущую версию и доступную на GitHub\n"
     printf "\n"
@@ -724,6 +726,201 @@ cmd_stop() {
     printf "${YELLOW}Остановлено.${NC}\n"
 }
 
+uninstall_processes() {
+    local proc exe args name
+    for proc in /proc/[0-9]*; do
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        exe=${exe%" (deleted)"}
+        case "$exe" in
+            /data/opt/soloist/bin/soloist|*/share/horohi.soloist/bin/soloist)
+                name=soloist ;;
+            /data/opt/soloist/bin/soloist-bridge|*/share/horohi.soloist/bin/soloist-bridge)
+                name=soloist-bridge ;;
+            */share/horohi.soloist/lib64/ld-linux-aarch64.so.1|/data/opt/soloist/lib64/ld-linux-aarch64.so.1)
+                args=$(tr '\000' ' ' 2>/dev/null < "$proc/cmdline") || continue
+                case "$args" in */bin/soloist\ *) name=soloist ;; *) continue ;; esac
+                ;;
+            */sh|*/ash|*/dash|*/bash|*/busybox)
+                args=$(tr '\000' ' ' 2>/dev/null < "$proc/cmdline") || continue
+                case "$args" in
+                    *" soloist-ram-guard "*horohi.soloist\ |*" soloist-activate "*horohi.soloist\ )
+                        name=soloist-helper ;;
+                    *" /data/opt/soloist/scripts/soloist-ram-guard.sh "*)
+                        name=soloist-ram-guard ;;
+                    *" /data/opt/soloist/scripts/audio-owner.sh watch "*|*"/share/horohi.soloist/scripts/audio-owner.sh watch "*)
+                        name=audio-owner ;;
+                    *"/share/horohi.soloist/scripts/yam-init.sh run "*|*"/share/horohi.soloist/scripts/soloist-service.sh "*)
+                        name=soloist-service ;;
+                    *) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        printf '%s (PID %s)\n' "$name" "${proc#/proc/}"
+    done
+}
+
+uninstall_check_processes() {
+    local remaining attempt=0
+    if [ ! -r /proc/self/cmdline ]; then
+        printf 'Не удалось проверить процессы через /proc.\n' >&2
+        return 1
+    fi
+    while :; do
+        remaining=$(uninstall_processes)
+        [ -n "$remaining" ] || return 0
+        [ "$attempt" -lt 12 ] || break
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    printf 'Обнаружены запущенные процессы Soloist:\n%s\n' "$remaining" >&2
+    return 1
+}
+
+uninstall_remove_hooks() (
+    local hook root_mode
+    for hook do
+        if [ -e "$hook" ] || [ -L "$hook" ]; then
+            root_mode=$(awk '$2 == "/" {print "," $4 ","; exit}' /proc/mounts)
+            case "$root_mode" in
+                *,ro,*)
+                    mount -o remount,rw / || exit 1
+                    trap 'mount -o remount,ro / || exit 1' EXIT
+                    trap 'exit 1' HUP INT TERM
+                    ;;
+            esac
+            rm -f "$@" || exit 1
+            exit 0
+        fi
+    done
+)
+
+uninstall_remove_standalone() {
+    local purge="$1" dir="/data/opt/soloist" link
+    if [ "$purge" = yes ]; then
+        rm -rf "$dir" || return 1
+    else
+        # This launcher contains the legacy API key and device name used by install.sh.
+        [ ! -f "$dir/start.sh" ] || chmod 600 "$dir/start.sh" || return 1
+        rm -rf "$dir/bin" "$dir/lib64" "$dir/scripts" || return 1
+        rm -f "$dir/stop.sh" "$dir/status.sh" "$dir/uninstall.sh" "$dir/toggle.sh" \
+            "$dir/search_and_play.sh" "$dir/install.sh" "$dir/version" || return 1
+    fi
+    for link in /data/opt/bin/soloist /data/opt/bin/soloistctl; do
+        if [ "$(readlink "$link" 2>/dev/null)" = "$dir/bin/soloist-cli" ]; then
+            rm -f "$link" || return 1
+        fi
+    done
+    rm -rf /tmp/soloist_cache
+}
+
+cmd_uninstall() {
+    local answer purge yam_bin profiles platform yam_real candidate legacy=no result=0
+    if [ "$#" -ne 0 ] || [ "$(id -u)" -ne 0 ]; then
+        printf 'Запустите soloist uninstall без аргументов от root на колонке.\n' >&2
+        return 1
+    fi
+
+    if [ "$IS_YAM" = 1 ]; then
+        platform=$(cmd_platform) || return 1
+        yam_bin=$(command -v yam 2>/dev/null || true)
+        if [ -z "$yam_bin" ]; then
+            for candidate in "$YAM_ROOT/bin/yam-run" "$YAM_ROOT/bin/yam"; do
+                if [ -x "$candidate" ]; then yam_bin="$candidate"; break; fi
+            done
+        fi
+        if [ -z "$yam_bin" ]; then
+            printf 'Не удалось найти команду yam.\n' >&2
+            return 1
+        fi
+        profiles=${YAM_PROFILES:-}
+        if [ -z "$profiles" ]; then
+            yam_real=$(readlink -f "$yam_bin" 2>/dev/null || printf '%s\n' "$YAM_ROOT/bin/yam")
+            for candidate in "$YAM_ROOT/platforms" "${yam_real%/*}/../platforms" \
+                /bkupgrade/data/yam/platforms ./platforms; do
+                if [ -r "$candidate/$platform.yaml" ]; then profiles="$candidate"; break; fi
+            done
+        fi
+        if [ -z "$profiles" ] || [ ! -r "$profiles/$platform.yaml" ]; then
+            printf 'Не найден профиль %s.yaml. Укажите каталог через YAM_PROFILES.\n' "$platform" >&2
+            return 1
+        fi
+        printf 'Пакет horohi/soloist, профиль YAM %s (%s).\n' "$platform" "$profiles"
+        if [ "$YAM_ROOT" = /data/yam ] && [ -f /data/opt/soloist/start.sh ]; then
+            legacy=yes
+            printf 'Также найдена прежняя Standalone-установка.\n'
+        fi
+    elif [ "$INSTALL_DIR" = /data/opt/soloist ] && [ -x "$INSTALL_DIR/stop.sh" ]; then
+        legacy=yes
+    else
+        printf 'Не найдена установленная копия Soloist.\n' >&2
+        return 1
+    fi
+
+    printf 'Удалить Soloist? [д/Н] '
+    IFS= read -r answer || return 1
+    case "$answer" in
+        д|Д|да|Да|ДА|[Yy]|[Yy][Ee][Ss]) ;;
+        *) printf 'Удаление отменено.\n'; return 0 ;;
+    esac
+    while :; do
+        printf 'Также удалить сохранённые ключи, токены и настройки? [д/н] '
+        IFS= read -r answer || return 1
+        case "$answer" in
+            д|Д|да|Да|ДА|[Yy]|[Yy][Ee][Ss]) purge=yes; break ;;
+            н|Н|нет|Нет|НЕТ|[Nn]|[Nn][Oo]) purge=no; break ;;
+            *) printf 'Ответьте «да» или «нет».\n' ;;
+        esac
+    done
+
+    cmd_stop
+    uninstall_check_processes || return 1
+
+    # The network helper is part of the package, so restore hosts before removing it.
+    if [ "$IS_YAM" = 0 ] || [ "$YAM_ROOT" = /data/yam ]; then
+        if [ -f "$INSTALL_DIR/scripts/spotify-network.sh" ]; then
+            SOLOIST_NET_BASE="$INSTALL_DIR" SOLOIST_NET_STATE="$DATA_ROOT" \
+                sh "$INSTALL_DIR/scripts/spotify-network.sh" off || return 1
+        fi
+    fi
+    if [ "$IS_YAM" = 1 ] && [ "$YAM_ROOT" = /data/yam ]; then
+        uninstall_remove_hooks /etc/init.d/S98soloist || return 1
+    fi
+    if [ "$legacy" = yes ]; then
+        uninstall_remove_hooks /etc/init.d/S99spotify-connect /etc/init.d/S99spotify-soloist || return 1
+    fi
+    if [ "$IS_YAM" = 1 ]; then
+        if ! "$yam_bin" --platform "$platform" --profiles "$profiles" --root "$YAM_ROOT" remove horohi/soloist; then
+            printf 'YAM не смог удалить пакет horohi/soloist.\n' >&2
+            uninstall_check_processes || true
+            return 1
+        fi
+        if [ "$purge" = yes ]; then
+            rm -rf -- "$CONF_DIR" "$DATA_ROOT" || result=1
+        fi
+        rm -rf -- "${YAM_RUN:-/tmp/yam}/soloist_cache" || result=1
+    fi
+    if [ "$legacy" = yes ]; then
+        uninstall_remove_standalone "$purge" || result=1
+    fi
+    if [ "$legacy" = yes ] || [ "${YAM_ROOT:-}" = /data/yam ]; then
+        rm -f /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log \
+            /tmp/soloist-audio-owner.log /tmp/soloist-network.log || result=1
+    fi
+
+    uninstall_check_processes || result=1
+    [ "$result" = 0 ] || return 1
+    printf 'Soloist удалён. Фоновые процессы Soloist остановлены.\n'
+    if [ "$purge" = no ]; then
+        printf 'Ключи и настройки сохранены в %s и %s.\n' "$CONF_DIR" "$DATA_ROOT"
+        if [ "$IS_YAM" = 1 ] && [ "$legacy" = yes ]; then
+            printf 'Настройки прежней установки сохранены в /data/opt/soloist.\n'
+        fi
+    else
+        printf 'Сохранённые ключи и настройки удалены.\n'
+    fi
+}
+
 cmd_logs() {
     LOG_FILE="/tmp/soloist.log"
     if [ "${1:-}" = "bridge" ] || [ "${1:-}" = "b" ]; then
@@ -917,6 +1114,48 @@ cmd_update() {
 
 trim_ws() {
     printf '%s\n' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+cmd_platform() {
+    local platform="${YAM_PLATFORM:-}" init_path identity
+    if [ -z "$platform" ] && [ "$IS_YAM" = 1 ]; then
+        init_path=$(readlink -f "$INSTALL_DIR/scripts/yam-init.sh" 2>/dev/null || true)
+        if [ -n "$init_path" ] && [ -r "${init_path%/*}/../.yam-platform" ]; then
+            IFS= read -r platform < "${init_path%/*}/../.yam-platform" || true
+        fi
+    fi
+    if [ -z "$platform" ]; then
+        identity=$(
+            {
+                getprop ro.product.device 2>/dev/null || true
+                cat /proc/device-tree/compatible /proc/device-tree/amlogic-dt-id 2>/dev/null || true
+            } | tr '\000' ' ' | tr '[:upper:]' '[:lower:]'
+        )
+        case "$identity" in
+            *yandexmini_2*|*yandexmini2*|*station-mini2*|*axg_mini2*) platform=yandexmini_2 ;;
+            *bergamot*|*station-mini3*) platform=bergamot ;;
+            *pickle*) platform=pickle ;;
+            *cucumber*) platform=cucumber ;;
+            *station-midi*|*station-max*|*yandexstation_2*) platform=yandexstation_2 ;;
+            *orion*) platform=orion ;;
+            *saturn*) platform=saturn ;;
+            *plum*|*prune*|*station-lite2*) platform=plum ;;
+            *yandexmicro*|*station-micro*|*blackthorn*) platform=yandexmicro ;;
+            *tulip*|*sun50iw1*|*yandexstation*) platform=yandexstation ;;
+            *yandexmidi*) platform=yandexmidi ;;
+            *yandexmini*|*station-mini*|*axg_s420*) platform=yandexmini ;;
+            *amlogic,a4*) platform=pickle ;;
+            *amlogic,a5\ *) platform=cucumber ;;
+            *amlogic,g12a*) platform=yandexstation_2 ;;
+            *amlogic,axg*) platform=yandexmini ;;
+        esac
+    fi
+    case "$platform" in
+        ''|*[!A-Za-z0-9_-]*)
+            printf 'Не удалось определить профиль колонки. Укажите ID через YAM_PLATFORM.\n' >&2
+            return 1 ;;
+    esac
+    printf '%s\n' "$platform"
 }
 
 detect_station_model() {
@@ -1561,6 +1800,13 @@ case "${1:-}" in
         ;;
     stop)
         cmd_stop
+        ;;
+    platform)
+        cmd_platform
+        ;;
+    uninstall)
+        shift
+        cmd_uninstall "$@"
         ;;
     logs|log)
         shift

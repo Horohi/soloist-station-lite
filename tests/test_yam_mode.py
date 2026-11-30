@@ -176,6 +176,7 @@ def test_shell_yam_layout():
             "request_state.sh",
             "search_and_play.sh",
             "soloist-cli",
+            "yam-init.sh",
             "yam-postinstall.sh",
         ):
             dst = pkg_share / "scripts" / name
@@ -206,6 +207,7 @@ def test_shell_yam_layout():
             "YAM_ETC": "/data/yam/etc",  # intentionally mimics stock platform YAML during --root sandbox
             "YAM_VAR": "/data/yam/var",
             "YAM_RUN": str(tmp / "run"),
+            "YAM_PLATFORM": "yandexmini_2",
         }
         # 1. Sandbox postinstall must honor YAM_ROOT instead of writing /data/yam
         subprocess.run([str(pkg_dir / "bin/soloist-postinstall")], env=env, check=True)
@@ -215,6 +217,11 @@ def test_shell_yam_layout():
 
         # 2. Invoking symlinked $YAM_ROOT/bin/soloist without YAM_* env writes to $YAM_ROOT/var/horohi.soloist/requests/led
         clean_env = {"PATH": "/bin:/usr/bin"}
+        cli = str(yam_root / "bin/soloist")
+        assert subprocess.check_output([cli, "platform"], env=clean_env, text=True) == "yandexmini_2\n"
+        assert subprocess.check_output(
+            [cli, "platform"], env={**clean_env, "YAM_PLATFORM": "yandexmicro"}, text=True,
+        ) == "yandexmicro\n"
         subprocess.run([str(yam_root / "bin/soloist"), "led", "on"], env=clean_env, check=True)
         assert (yam_root / "var/horohi.soloist/requests/led").read_text() == "1\n"
 

@@ -155,7 +155,7 @@ start_daemons() {
                 LD_LIBRARY_PATH="$_lib" "$_bin" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 && break
             fi
         done
-    ' sh "$PKG_SHARE" >/dev/null 2>&1 &
+    ' soloist-activate "$PKG_SHARE" >/dev/null 2>&1 &
 }
 
 run_foreground() {

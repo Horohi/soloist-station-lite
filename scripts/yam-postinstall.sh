@@ -24,6 +24,10 @@ CACHE_DIR="$YAM_RUN/soloist_cache"
 mkdir -p "$CONF_DIR" "$DATA_ROOT/requests" "$DATA_ROOT/cache" "$CACHE_DIR/cache" "$CACHE_DIR/Storage"
 chmod 700 "$DATA_ROOT/requests" 2>/dev/null || true
 
+if [ -n "${YAM_PLATFORM:-}" ]; then
+    printf '%s\n' "$YAM_PLATFORM" > "$PKG_SHARE/.yam-platform"
+fi
+
 if [ ! -L "$DATA_ROOT/cache/Storage" ]; then
     rm -rf "$DATA_ROOT/cache/Storage" 2>/dev/null || true
     ln -sfn "$CACHE_DIR/Storage" "$DATA_ROOT/cache/Storage" 2>/dev/null || true
