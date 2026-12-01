@@ -172,6 +172,8 @@ static int64_t touch_down_time, last_touch_release_time, cancel_alice_until_ms;
 #define LED_FX_ERROR  5
 static int g_ws_fx_active = 0;
 static int g_ws_play_fx_calls = 0;
+static int vol_led_yield_calls = 0;
+static inline void led_yield_for_volume(int64_t now) { (void)now; vol_led_yield_calls++; }
 static inline void led_fx_trigger(int fx_type) {
     g_ws_fx_active = fx_type;
     if (fx_type == LED_FX_PLAY) g_ws_play_fx_calls++;
@@ -208,7 +210,7 @@ static void check(int good, const char *name) {
     printf("%s %s\n", good ? "PASS" : "FAIL", name); if (!good) failures++;
 }
 static void clear_calls(void) {
-    command_calls = search_calls = resume_calls = suppressed_calls = tts_calls = 0;
+    command_calls = search_calls = resume_calls = suppressed_calls = tts_calls = vol_led_yield_calls = 0;
     command[0] = 0; command_arg[0] = 0; last_tts[0] = 0;
 }
 static void reset_media(void) {
@@ -708,6 +710,16 @@ int main(void) {
     voice("включи песню Режим");
     check(voice_mode == VOICE_MODE_SPOTIFY && search_calls == 1 && tts_calls == 0,
           "explicit song Режим triggers catalog search rather than mode switch");
+
+    // Volume buttons yield LEDs even in Yandex mode without triggering bridge playback commands
+    reset_media();
+    input(115, 1); input(115, 0);
+    check(vol_led_yield_calls == 2 && command_calls == 0 && suppressed_calls == 0,
+          "KEY_VOLUMEUP triggers led_yield_for_volume without suppressing Alice or queuing commands");
+    reset_media(); voice_mode = VOICE_MODE_YANDEX;
+    input(114, 1); input(114, 0);
+    check(vol_led_yield_calls == 2 && command_calls == 0 && suppressed_calls == 0,
+          "KEY_VOLUMEDOWN yields LEDs even in Yandex mode");
 
     return failures ? 1 : 0;
 }

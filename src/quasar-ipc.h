@@ -101,6 +101,15 @@ static int64_t g_tts_hold_until_ms = 0;
 static int g_tts_speaking_seen = 0;
 static uint64_t g_alice_state = 0;
 static int64_t g_led_alice_yield_until_ms = 0;
+#define LED_VOLUME_YIELD_MS 3000
+static int64_t g_led_volume_yield_until_ms = 0;
+
+static inline void led_yield_for_volume(int64_t now) {
+    int64_t until = now + LED_VOLUME_YIELD_MS;
+    if (g_led_volume_yield_until_ms < until) {
+        g_led_volume_yield_until_ms = until;
+    }
+}
 
 static void duck_shm_init(void) {
     sys_unlink(SOLOIST_YIELD_DEFAULT_PATH);
@@ -132,12 +141,14 @@ static inline int is_alice_visual_state(uint64_t st) {
     return (st == 1 || st == 2 || st == 3 || st == 5);
 }
 
-/* Yield /sys/class/leds whenever maind renders Alice listening/thinking/speaking LEDs */
+/* Yield /sys/class/leds whenever maind renders Alice listening/thinking/speaking LEDs
+ * or native volume ring indicator (volume.led / VolumePattern). */
 static inline int alice_owns_leds(int64_t now) {
     return is_alice_visual_state(g_alice_state) ||
            g_ducking_active ||
            now < g_tts_hold_until_ms ||
-           now < g_led_alice_yield_until_ms;
+           now < g_led_alice_yield_until_ms ||
+           now < g_led_volume_yield_until_ms;
 }
 
 static void set_alsa_yield(int enable, int64_t now) {

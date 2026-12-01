@@ -222,7 +222,7 @@ static int check_quasar_vol_fallback(int64_t now, int *target_out) {
     return 1;
 }
 
-static void on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
+static int on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
     if (qvol < 0) qvol = 0;
     if (qvol > 100) qvol = 100;
 
@@ -238,7 +238,7 @@ static void on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
         if (last_user_ws_vol_ms == 0 && (current_soloist_vol != qvol || !ws_initial_vol_synced)) {
             need_soloist_vol_sync = 1;
         }
-        return;
+        return 0;
     }
 
     quasar_vol = qvol;
@@ -250,7 +250,7 @@ static void on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
         quasar_vol_fallback_amixer = 0;
     }
     if (qvol == last_quasar_reported_vol) {
-        return;
+        return 0;
     }
     last_quasar_reported_vol = qvol;
 
@@ -267,6 +267,7 @@ static void on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
             need_soloist_vol_sync = 1;
         }
     }
+    return 1;
 }
 
 #endif

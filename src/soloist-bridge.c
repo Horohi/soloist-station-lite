@@ -2116,7 +2116,9 @@ void _start(void) {
                         int qvol = 0;
                         uint64_t qsrc = 0;
                         if (parse_quasar_vol_frame(quasar_vol_buf + 4, fl, &qvol, &qsrc)) {
-                            on_quasar_volume_state(qvol, qsrc, now);
+                            if (on_quasar_volume_state(qvol, qsrc, now)) {
+                                led_yield_for_volume(now);
+                            }
                         }
                         unsigned long rem = quasar_vol_buf_pos - (4 + fl);
                         for (unsigned long i = 0; i < rem; i++) quasar_vol_buf[i] = quasar_vol_buf[4 + fl + i];
@@ -2160,8 +2162,16 @@ void _start(void) {
                             int is_prev_key = (ev.code == 165 /* KEY_PREVIOUSSONG */ ||
                                                ev.code == 158 /* KEY_BACK */ ||
                                                ev.code == 168 /* KEY_REWIND */);
+                            int is_volume_key = (ev.code == 114 /* KEY_VOLUMEDOWN */ ||
+                                                 ev.code == 115 /* KEY_VOLUMEUP */);
 
                             if (ev.type == 1 /* EV_KEY */) {
+                                if (is_volume_key) {
+                                    if (ev.value == 0 || ev.value == 1 || ev.value == 2) {
+                                        led_yield_for_volume(now_ms());
+                                    }
+                                    continue;
+                                }
                                 if (voice_mode == VOICE_MODE_YANDEX && !spotify_device_is_active) {
                                     continue;
                                 }
@@ -2338,6 +2348,10 @@ void _start(void) {
             if (spotify_device_is_active) {
                 last_sent_to_quasar_vol = target;
                 last_sent_to_quasar_ms = now_sync;
+                led_yield_for_volume(now_sync);
+                if (g_led_hw.is_zero_indexed || g_led_hw.is_plum) {
+                    led_visualizer_tick(now_sync);
+                }
                 int sent_quasar = 0;
                 if (quasar_io_fd >= 0 && !quasar_vol_fallback_amixer) {
                     if (send_quasar_volume(quasar_io_fd, target) < 0) {

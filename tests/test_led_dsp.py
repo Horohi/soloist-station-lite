@@ -189,6 +189,8 @@ static int g_led_writes = 0;
 static int g_zero_writes = 0;
 static int g_last_r1 = -1;
 static int g_zone_rgb[3][3] = {{{{0}}}};
+static char g_last_trig_str[32] = {{0}};
+static int g_trig_writes = 0;
 
 static int64_t now_ms(void) {{ return g_mock_now; }}
 static int sys_shmget(int k, int sz, int flg) {{ (void)k; (void)sz; (void)flg; return g_mock_shmid; }}
@@ -213,13 +215,19 @@ static void write_sysfs_int(const char *path, int val) {{
         else if (strstr(path, bpat)) g_zone_rgb[zi - 1][2] = val;
     }}
 }}
-static void write_sysfs_str(const char *path, const char *str) {{ (void)path; (void)str; g_led_writes++; }}
+static void write_sysfs_str(const char *path, const char *str) {{
+    (void)path;
+    snprintf(g_last_trig_str, sizeof(g_last_trig_str), "%s", str ? str : "");
+    g_trig_writes++;
+    g_led_writes++;
+}}
 static int playback_status = 1;
 static int spotify_device_is_active = 1;
 static int g_ducking_active = 0;
 static int64_t g_tts_hold_until_ms = 0;
 static uint64_t g_alice_state = 0;
 static int64_t g_led_alice_yield_until_ms = 0;
+static int64_t g_led_volume_yield_until_ms = 0;
 
 static inline int is_alice_visual_state(uint64_t st) {{
     return (st == 1 || st == 2 || st == 3 || st == 5);
@@ -228,7 +236,8 @@ static inline int alice_owns_leds(int64_t now) {{
     return is_alice_visual_state(g_alice_state) ||
            g_ducking_active ||
            now < g_tts_hold_until_ms ||
-           now < g_led_alice_yield_until_ms;
+           now < g_led_alice_yield_until_ms ||
+           now < g_led_volume_yield_until_ms;
 }}
 
 {slice_between(SRC, "static const uint8_t sin64[64] = {", "static void write_sysfs_int(")}
@@ -563,6 +572,53 @@ int main(void) {{
     if (g_led_fx_type != LED_FX_NONE || g_zone_rgb[0][1] != 0 || g_zone_rgb[1][1] != 0) {{
         fprintf(stderr, "FAIL g_led_fx_enabled=0 did not suppress FX cleanly\\n");
         return 46;
+    }}
+
+    // 14. Volume LED yield prevents equalizer overwrite/zero-clear on micro and restores led_ring_fb on plum
+    g_mock_shmid = -1;
+    g_led_enabled = 1;
+    g_led_fx_enabled = 1;
+    playback_status = 1;
+    spotify_device_is_active = 1;
+    g_alice_state = 0;
+    g_led_alice_yield_until_ms = 0;
+    g_led_volume_yield_until_ms = 0;
+    g_led_hw.is_plum = 0;
+    g_led_hw.is_zero_indexed = 0;
+    g_led_frame = 9;
+    led_visualizer_tick(30000);
+    if (g_last_r1 <= 0) {{
+        fprintf(stderr, "FAIL expected lit equalizer before volume yield\\n");
+        return 47;
+    }}
+    g_led_writes = 0;
+    g_zero_writes = 0;
+    g_led_volume_yield_until_ms = 33000;
+    led_visualizer_tick(30100);
+    led_visualizer_tick(31500);
+    if (g_led_writes != 0 || g_zero_writes != 0) {{
+        fprintf(stderr, "FAIL equalizer wrote LEDs during volume yield on micro: writes=%d zeros=%d\\n",
+                g_led_writes, g_zero_writes);
+        return 48;
+    }}
+    g_led_frame = 9;
+    led_visualizer_tick(33010);
+    if (g_led_writes == 0 || g_last_r1 <= 0) {{
+        fprintf(stderr, "FAIL equalizer did not resume after volume yield expired\\n");
+        return 49;
+    }}
+
+    // Plum model must clear ring and restore led_ring_fb trigger across RGB channels during volume yield
+    g_led_hw.is_plum = 1;
+    strcpy(g_led_hw.prefix, "/sys/class/leds/plum:");
+    g_trig_writes = 0;
+    g_last_trig_str[0] = 0;
+    g_led_volume_yield_until_ms = 36000;
+    led_visualizer_tick(33100);
+    if (g_trig_writes != 9 || strcmp(g_last_trig_str, "led_ring_fb\\n") != 0) {{
+        fprintf(stderr, "FAIL plum volume yield expected 9 trigger writes of led_ring_fb, got %d (%s)\\n",
+                g_trig_writes, g_last_trig_str);
+        return 50;
     }}
     return 0;
 }}

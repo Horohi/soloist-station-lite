@@ -233,7 +233,10 @@ int main(void) {
     // 5. Boot order A: Quasar reports 10%, then Soloist WS playback_state reports 100%
     reset_vol_state();
     mock_now = 10000;
-    on_quasar_volume_state(10, 1000, mock_now);
+    CHECK(on_quasar_volume_state(10, 1000, mock_now) == 0,
+          "Initial Quasar volume sync returns 0 without triggering LED yield");
+    CHECK(on_quasar_volume_state(10, 1000, mock_now + 50) == 0,
+          "Duplicate Quasar volume update returns 0 without triggering LED yield");
     need_soloist_vol_sync = 0; // suppose WS wasn't connected yet
     handle_soloist_ws_json("{\"type\":\"playback_state\",\"status\":\"paused\",\"volume\":100}");
     CHECK(pending_quasar_vol == -1 && need_soloist_vol_sync == 1 && quasar_vol == 10,
@@ -273,15 +276,13 @@ int main(void) {
     last_sent_to_quasar_vol = 37;
     last_sent_to_quasar_ms = 20060;
     mock_now = 20100;
-    on_quasar_volume_state(35, 1000, mock_now);
-    CHECK(need_soloist_vol_sync == 0 && quasar_vol == 35,
-          "Quantized Quasar echo (37% -> 35% source=1000) does not yank Spotify slider back");
+    CHECK(on_quasar_volume_state(35, 1000, mock_now) == 1 && need_soloist_vol_sync == 0 && quasar_vol == 35,
+          "Quantized Quasar echo (37% -> 35% source=1000) returns 1 for LED yield without yanking slider back");
 
     // 8. Hardware Button / Alice Voice change syncs Spotify + Soloist echo suppression
     mock_now = 20500;
-    on_quasar_volume_state(40, 1 /* Button */, mock_now);
-    CHECK(need_soloist_vol_sync == 1 && quasar_vol == 40,
-          "Speaker button change (35 -> 40, source=Button) triggers Soloist WS sync");
+    CHECK(on_quasar_volume_state(40, 1 /* Button */, mock_now) == 1 && need_soloist_vol_sync == 1 && quasar_vol == 40,
+          "Speaker button change (35 -> 40, source=Button) returns 1 and triggers Soloist WS sync");
     need_soloist_vol_sync = 0;
     last_sent_to_soloist_vol = 40;
     last_sent_to_soloist_ms = 20500;

@@ -358,17 +358,20 @@ static void led_all_off(void) {
      * animation into the framebuffer that only it reads. Upstream restored the
      * trigger for plum only, so a Midi loses Alice's ring indication. */
     if (g_led_hw.is_plum || g_led_hw.is_zero_indexed) {
+        static const char *const chans[3] = {"red", "green", "blue"};
         const char *trig = g_led_hw.is_plum ? "led_ring_fb\n" : "ledfb-ring\n";
         for (int z = start; z < end; z++) {
-            char tpath[80];
-            build_led_path(tpath, sizeof(tpath), "red", z);
-            for (int i = 0; tpath[i]; i++) {
-                if (tpath[i] == 'b' && tpath[i+1] == 'r') {
-                    str_copy(tpath + i, "trigger", sizeof(tpath) - i);
-                    break;
+            for (int c = 0; c < 3; c++) {
+                char tpath[80];
+                build_led_path(tpath, sizeof(tpath), chans[c], z);
+                for (int i = 0; tpath[i]; i++) {
+                    if (tpath[i] == '/' && tpath[i + 1] == 'b' && tpath[i + 2] == 'r') {
+                        str_copy(tpath + i + 1, "trigger", sizeof(tpath) - (unsigned long)(i + 1));
+                        break;
+                    }
                 }
+                write_sysfs_str(tpath, trig);
             }
-            write_sysfs_str(tpath, trig);
         }
     }
 }
@@ -840,7 +843,7 @@ static void led_visualizer_tick(int64_t now) {
          * reattaching the trigger -- otherwise maind animates into a
          * framebuffer nobody reads and the ring stays dark. Other models keep
          * upstream's hands-off policy (their trigger handling differs). */
-        if (g_led_hw.is_zero_indexed) {
+        if (g_led_hw.is_zero_indexed || g_led_hw.is_plum) {
             if (g_led_last_active || g_led_ring_dirty || g_audio_shm_ptr) {
                 led_all_off();
             }
