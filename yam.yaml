@@ -19,6 +19,7 @@ targets:
 files:
   bin/soloist: scripts/soloist-cli
   bin/soloist-postinstall: scripts/yam-postinstall.sh
+  bin/soloist-service: scripts/yam-init.sh
   share/horohi.soloist/bin/soloist: bin/soloist
   share/horohi.soloist/bin/soloist-bridge: bin/soloist-bridge
   share/horohi.soloist/bin/curl: bin/curl
@@ -42,7 +43,7 @@ files:
   share/horohi.soloist/version: version
 services:
   soloist:
-    exec: ["share/horohi.soloist/scripts/yam-init.sh", "run"]
+    exec: ["bin/soloist-service", "run"]
     restart: on-failure
     after: [network]
 postinstall: ["bin/soloist-postinstall"]

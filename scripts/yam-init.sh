@@ -4,9 +4,20 @@
 if [ -n "${YAM_PKG:-}" ] && [ -d "$YAM_PKG/share/horohi.soloist/bin" ]; then
     PKG_SHARE="$YAM_PKG/share/horohi.soloist"
 else
-    PKG_SHARE="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+    _init_parent="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+    _init_real="$(readlink -f "$0" 2>/dev/null || true)"
+    _init_real_parent=""
+    [ -z "$_init_real" ] || _init_real_parent="$(cd "$(dirname "$_init_real")/.." 2>/dev/null && pwd)"
+    if [ -d "$_init_parent/share/horohi.soloist/bin" ]; then
+        PKG_SHARE="$_init_parent/share/horohi.soloist"
+    elif [ -n "$_init_real_parent" ] && [ -d "$_init_real_parent/share/horohi.soloist/bin" ]; then
+        PKG_SHARE="$_init_real_parent/share/horohi.soloist"
+    elif [ -d "$_init_parent/bin" ] && [ -f "$_init_parent/scripts/soloist-service.sh" ]; then
+        PKG_SHARE="$_init_parent"
+    else
+        PKG_SHARE="${YAM_ROOT:-/data/yam}/share/horohi.soloist"
+    fi
 fi
-[ -d "$PKG_SHARE/bin" ] || PKG_SHARE="${YAM_ROOT:-/data/yam}/share/horohi.soloist"
 
 if [ -z "${YAM_ROOT:-}" ]; then
     case "$PKG_SHARE" in
