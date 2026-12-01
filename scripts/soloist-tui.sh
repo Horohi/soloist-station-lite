@@ -1569,6 +1569,40 @@ save_oauth_to_disk() {
     esac
 }
 
+run_tui_soloist_ctl() {
+    _ctl_bin="$BASE_DIR/bin/soloist"
+    _ctl_lib="$BASE_DIR/lib64"
+    _ctl_ld="$_ctl_lib/ld-linux-aarch64.so.1"
+    [ -x "$_ctl_bin" ] || return 1
+    if [ -x "$_ctl_ld" ] && ! LD_LIBRARY_PATH="$_ctl_lib" "$_ctl_bin" --help >/dev/null 2>&1; then
+        LD_LIBRARY_PATH="$_ctl_lib" "$_ctl_ld" --library-path "$_ctl_lib" --argv0 "$_ctl_bin" "$_ctl_bin" "$@"
+    else
+        LD_LIBRARY_PATH="$_ctl_lib" "$_ctl_bin" "$@"
+    fi
+}
+
+verify_tui_player_health() {
+    HEALTH_PLAYER_OK=0
+    HEALTH_LOGIN_STATE="unknown"
+    [ -x "$BASE_DIR/bin/soloist" ] || return 0
+    _h_try=0
+    _h_max="${SOLOIST_HEALTH_RETRIES:-6}"
+    while [ "$_h_try" -lt "$_h_max" ]; do
+        _h_out=$(run_tui_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        if [ -n "$_h_out" ]; then
+            HEALTH_PLAYER_OK=1
+            case "$_h_out" in
+                *'logged in: yes'*) HEALTH_LOGIN_STATE="yes" ;;
+                *'logged in: no'*)  HEALTH_LOGIN_STATE="no" ;;
+            esac
+            return 0
+        fi
+        _h_try=$((_h_try + 1))
+        [ "$_h_try" -ge "$_h_max" ] || sleep "${SOLOIST_HEALTH_DELAY:-0.5}"
+    done
+    return 0
+}
+
 apply_setup_config() {
     clear_screen
     draw_header "Сохранение и перезапуск"
@@ -1616,8 +1650,9 @@ apply_setup_config() {
             mv -f "$_tmp_api" "$CONF_DIR/spotify_api.conf"
         )
         printf '  %s✓%s Сохранён %s/spotify_api.conf\n' "$GREEN" "$NC" "$CONF_DIR"
-    elif [ "$CLEARED_WEB_API" = 1 ]; then
+    elif [ -f "$CONF_DIR/spotify_api.conf" ]; then
         rm -f "$CONF_DIR/spotify_api.conf"
+        printf '  %s✓%s Сброшен %s/spotify_api.conf (параметры по умолчанию)\n' "$GREEN" "$NC" "$CONF_DIR"
     fi
 
     save_oauth_to_disk
@@ -1638,7 +1673,8 @@ apply_setup_config() {
     # Sync runtime request states for bridge (mode_state, led_state, led_fx_state)
     printf '%s\n' "$VOICE_MODE" > "$DATA_ROOT/requests/mode_state"
     if [ "$LED_VISUALIZER" != "white" ] || [ "$LED_ANIMATIONS" != "on" ] || \
-       [ -f "$DATA_ROOT/requests/.led_v1312_default" ] || [ -f "$DATA_ROOT/requests/led_state" ]; then
+       [ -f "$DATA_ROOT/requests/.led_v1312_default" ] || [ -f "$DATA_ROOT/requests/led_state" ] || \
+       [ -f "$DATA_ROOT/requests/led_fx_state" ]; then
         printf '1\n' > "$DATA_ROOT/requests/.led_v1312_default"
         if [ "$LED_VISUALIZER" = "off" ]; then
             printf 'off\n' > "$DATA_ROOT/requests/led_state"
@@ -1661,21 +1697,48 @@ apply_setup_config() {
     fi
     printf '  %s✓%s Настроена сеть (%s)\n' "$GREEN" "$NC" "$NETWORK_MODE"
 
+    _setup_ok=1
     if [ "${SOLOIST_SETUP_NO_RESTART:-0}" != 1 ]; then
         printf '  Перезапуск службы Soloist...\n'
+        _restart_rc=0
         if [ "$INSTALL_MODE" = "yam" ] && [ -f "$BASE_DIR/scripts/yam-init.sh" ]; then
             YAM_ROOT="${YAM_ROOT:-/data/yam}" YAM_VAR="${YAM_VAR:-$YAM_ROOT/var}" YAM_ETC="${YAM_ETC:-$YAM_ROOT/etc}" \
-                sh "$BASE_DIR/scripts/yam-init.sh" restart || true
+                sh "$BASE_DIR/scripts/yam-init.sh" restart || _restart_rc=$?
         elif [ -f "$BASE_DIR/start.sh" ]; then
             [ ! -x "$BASE_DIR/stop.sh" ] || "$BASE_DIR/stop.sh" >/dev/null 2>&1 || true
-            sleep 1
-            sh "$BASE_DIR/start.sh" || true
+            sleep "${SOLOIST_RESTART_DELAY:-1}"
+            sh "$BASE_DIR/start.sh" || _restart_rc=$?
+        else
+            _restart_rc=1
         fi
-        printf '  %s✓%s Служба перезапущена\n' "$GREEN" "$NC"
+
+        if [ "$_restart_rc" != 0 ]; then
+            _setup_ok=0
+            printf '  %s✕%s Служба Soloist не запустилась (код %s). Проверьте: soloist logs\n' "$BRED" "$NC" "$_restart_rc"
+        else
+            verify_tui_player_health
+            if [ "$HEALTH_PLAYER_OK" != 1 ]; then
+                _setup_ok=0
+                printf '  %s✕%s Служба запущена, но плеер не отвечает на 127.0.0.1:9090 (проверьте: soloist logs)\n' "$BRED" "$NC"
+            else
+                printf '  %s✓%s Служба перезапущена, плеер отвечает\n' "$GREEN" "$NC"
+            fi
+        fi
     fi
 
-    printf '\n%s=== Настройка успешно завершена! ===%s\n' "$BGREEN" "$NC"
+    if [ "$_setup_ok" = 1 ]; then
+        printf '\n%s=== Настройка успешно завершена! ===%s\n' "$BGREEN" "$NC"
+    else
+        printf '\n%s=== Настройки сохранены, но плеер не отвечает! ===%s\n' "$BRED" "$NC"
+    fi
     printf '  Имя устройства в Spotify: %s%s%s\n' "$CYAN" "$DEVICE_NAME" "$NC"
+    if [ "${SOLOIST_SETUP_NO_RESTART:-0}" != 1 ] && [ "$_setup_ok" = 1 ]; then
+        case "${HEALTH_LOGIN_STATE:-unknown}" in
+            yes) printf '  Вход в Spotify:           %sвыполнен%s\n' "$GREEN" "$NC" ;;
+            no)  printf '  Вход в Spotify:           %sне выполнен (выберите колонку в Spotify или проверьте API Key/сеть)%s\n' "$YELLOW" "$NC" ;;
+            *)   printf '  Вход в Spotify:           %sнеизвестен (soloist status)%s\n' "$YELLOW" "$NC" ;;
+        esac
+    fi
     if [ "$OAUTH_CONNECTED" = 1 ]; then
         printf '  Библиотека OAuth:         %sподключён%s\n' "$GREEN" "$NC"
     else

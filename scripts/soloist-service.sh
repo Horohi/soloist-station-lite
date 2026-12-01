@@ -66,9 +66,9 @@ if [ -z "$API_KEY" ] && [ -f "/data/opt/soloist/start.sh" ]; then
     API_KEY=$(grep -o 'API_KEY="[^"]*"' /data/opt/soloist/start.sh 2>/dev/null | cut -d'"' -f2 || true)
 fi
 
-if [ -z "$API_KEY" ]; then
-    echo "[service] Warning: API_KEY is not set in $CONFIG_FILE (using dummy placeholder)" >&2
-    API_KEY="dummy"
+if [ -z "$API_KEY" ] || [ "$API_KEY" = "dummy" ]; then
+    echo "[service] Установлено, требуется ключ Soloist в $CONFIG_FILE (запустите: soloist setup)" >&2
+    exit 1
 fi
 
 COMPAT=""

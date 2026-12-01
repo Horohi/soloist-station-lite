@@ -2,9 +2,11 @@
 """Verify YAM v2 path resolution across soloist-bridge C code and shell scripts."""
 import os
 import pathlib
+import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "src/soloist-bridge.c").read_text()
@@ -887,6 +889,150 @@ def test_cli_voice_mode():
         print("PASS soloist mode CLI status, transitions, and request files")
 
 
+def test_max_refusal_yam_watchdog_and_health():
+    with tempfile.TemporaryDirectory(prefix="soloist-yam-rel-") as d:
+        tmp = pathlib.Path(d)
+
+        # 1. install.sh must refuse yandexstation_2 before touching /data/opt/soloist or stopping services
+        fake_getprop = tmp / "getprop"
+        fake_getprop.write_text('#!/bin/sh\n[ "$1" = ro.product.device ] && printf "yandexstation_2\\n"\n')
+        fake_getprop.chmod(0o755)
+        res_max = subprocess.run(
+            ["sh", str(ROOT / "install.sh"), "--linear"],
+            env={"PATH": "/bin:/usr/bin", "SOLOIST_GETPROP_BIN": str(fake_getprop)},
+            capture_output=True, text=True, timeout=5,
+        )
+        assert res_max.returncode != 0 and "Станция Макс" in res_max.stderr, res_max.stdout + res_max.stderr
+
+        # 2. YAM postinstall / soloist-service / yam-init must refuse dummy key launch cleanly
+        yam_root = tmp / "yam"
+        pkg_dir = yam_root / "pkgs/horohi/soloist/1.6.0"
+        pkg_share = pkg_dir / "share/horohi.soloist"
+        (pkg_dir / "bin").mkdir(parents=True)
+        (pkg_share / "bin").mkdir(parents=True)
+        (pkg_share / "scripts").mkdir(parents=True)
+        (pkg_share / "lib64").mkdir(parents=True)
+        (yam_root / "bin").mkdir(parents=True)
+        (yam_root / "share").mkdir(parents=True)
+        (yam_root / "etc/horohi.soloist").mkdir(parents=True)
+        (yam_root / "var/horohi.soloist/requests").mkdir(parents=True)
+
+        for name in ("soloist-service.sh", "yam-init.sh", "yam-postinstall.sh", "stop.sh", "status.sh", "soloist-cli"):
+            dst = pkg_share / "scripts" / name
+            dst.write_text((ROOT / "scripts" / name).read_text())
+            dst.chmod(0o755)
+        (pkg_share / "config.env.example").write_text((ROOT / "config.env.example").read_text())
+        (pkg_dir / "bin/soloist-service").write_text((ROOT / "scripts/yam-init.sh").read_text())
+        (pkg_dir / "bin/soloist-service").chmod(0o755)
+        (pkg_dir / "bin/soloist-postinstall").write_text((ROOT / "scripts/yam-postinstall.sh").read_text())
+        (pkg_dir / "bin/soloist-postinstall").chmod(0o755)
+        (yam_root / "share/horohi.soloist").symlink_to(pkg_share)
+
+        svc_res = subprocess.run(
+            ["sh", str(pkg_share / "scripts/soloist-service.sh")],
+            env={"PATH": "/bin:/usr/bin", "YAM_ROOT": str(yam_root), "YAM_PKG": str(pkg_dir),
+                 "YAM_ETC": str(yam_root / "etc"), "YAM_VAR": str(yam_root / "var"), "YAM_RUN": str(tmp / "run")},
+            capture_output=True, text=True, timeout=5,
+        )
+        assert svc_res.returncode != 0 and "требуется ключ Soloist" in svc_res.stderr, svc_res.stderr
+
+        # yam-init run with empty API_KEY exits 0 without starting daemons (avoids crash-loop before setup)
+        common_yam_env = {
+            "PATH": "/bin:/usr/bin",
+            "YAM_ROOT": str(yam_root), "YAM_PKG": str(pkg_dir),
+            "YAM_ETC": str(yam_root / "etc"), "YAM_VAR": str(yam_root / "var"), "YAM_RUN": str(tmp / "run"),
+            "SOLOIST_LEGACY_START_FILE": str(tmp / "no-start.sh"),
+            "SOLOIST_START_SETTLE": "0.1", "SOLOIST_BRIDGE_SETTLE": "0.1", "SOLOIST_WATCHDOG_SLEEP": "0.1",
+        }
+        empty_run = subprocess.run(
+            ["sh", str(pkg_dir / "bin/soloist-service"), "run"],
+            env=common_yam_env, capture_output=True, text=True, timeout=5,
+        )
+        assert empty_run.returncode == 0 and "требуется ключ Soloist" in empty_run.stderr
+
+        # soloist status shows clear message when key is missing and player is stopped
+        st_missing = subprocess.run(
+            ["sh", str(pkg_share / "scripts/soloist-cli"), "status"],
+            env={"PATH": "/bin:/usr/bin", "INSTALL_DIR": str(pkg_share),
+                 "YAM_ROOT": str(yam_root), "YAM_ETC": str(yam_root / "etc"), "YAM_VAR": str(yam_root / "var")},
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        assert "требуется ключ Soloist" in st_missing.stdout, st_missing.stdout
+
+        # 3. Compile tiny C daemons named soloist & soloist-bridge so pid_alive verifies watchdog exit 1 on crash
+        sleeper_c = tmp / "sleeper.c"
+        sleeper_c.write_text('#include <string.h>\n#include <unistd.h>\nint main(int argc, char **argv){ if (argc > 1 && (strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "--help") == 0)) return 0; for(;;) sleep(30); }\n')
+        for bname in ("soloist", "soloist-bridge"):
+            subprocess.run(["cc", str(sleeper_c), "-o", str(pkg_share / "bin" / bname)], check=True)
+        (yam_root / "etc/horohi.soloist/config.env").write_text('API_KEY="spak_real_key"\nDEVICE_NAME="Test"\n')
+
+        wd = subprocess.Popen(["sh", str(pkg_dir / "bin/soloist-service"), "run"], env=common_yam_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            bridge_pid_f = yam_root / "var/horohi.soloist/bridge.pid"
+            solo_pid_f = yam_root / "var/horohi.soloist/soloist.pid"
+            while time.monotonic() < deadline and not (bridge_pid_f.exists() and solo_pid_f.exists()):
+                time.sleep(0.05)
+            time.sleep(0.3)
+            bpid = int(bridge_pid_f.read_text().strip())
+            spid = int(solo_pid_f.read_text().strip())
+            os.kill(bpid, signal.SIGKILL)  # Simulate unexpected bridge crash
+            out_wd, err_wd = wd.communicate(timeout=5)
+            assert wd.returncode == 1, f"Watchdog must exit non-zero on crash: rc={wd.returncode}\n{err_wd}"
+            try:
+                os.kill(spid, 0)
+                raise AssertionError("Surviving soloist process was not stopped after bridge crash!")
+            except ProcessLookupError:
+                pass
+        finally:
+            if wd.poll() is None:
+                wd.kill()
+                wd.wait()
+
+        # Intentional SIGTERM must stop cleanly with exit 0
+        wd2 = subprocess.Popen(["sh", str(pkg_dir / "bin/soloist-service"), "run"], env=common_yam_env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(0.5)
+            wd2.terminate()
+            wd2.communicate(timeout=5)
+            assert wd2.returncode == 0, f"Intentional stop must exit 0, got {wd2.returncode}"
+        finally:
+            if wd2.poll() is None:
+                wd2.kill()
+                wd2.wait()
+
+        # 4. Standalone soloist-cli restart must report start failure and health/login state
+        sa = tmp / "sa"
+        (sa / "bin").mkdir(parents=True)
+        (sa / "scripts").mkdir(parents=True)
+        (sa / "data").mkdir(parents=True)
+        (sa / "scripts/soloist-cli").write_text((ROOT / "scripts/soloist-cli").read_text())
+        (sa / "stop.sh").write_text("#!/bin/sh\nexit 0\n")
+        (sa / "stop.sh").chmod(0o755)
+        (sa / "start.sh").write_text("#!/bin/sh\nexit 1\n")
+        (sa / "bin/soloist").write_text('#!/bin/sh\n[ "$1" = --help ] && exit 0\nexit 1\n')
+        (sa / "bin/soloist").chmod(0o755)
+        cli_env = {"PATH": "/bin:/usr/bin", "INSTALL_DIR": str(sa), "SOLOIST_RESTART_DELAY": "0",
+                   "SOLOIST_HEALTH_RETRIES": "1", "SOLOIST_HEALTH_DELAY": "0"}
+        bad_r = subprocess.run(["sh", str(sa / "scripts/soloist-cli"), "restart"],
+                               env=cli_env, capture_output=True, text=True)
+        assert bad_r.returncode != 0 and "Готово!" not in bad_r.stdout, bad_r.stdout + bad_r.stderr
+
+        (sa / "start.sh").write_text("#!/bin/sh\nexit 0\n")
+        no_ctl = subprocess.run(["sh", str(sa / "scripts/soloist-cli"), "restart"],
+                                env=cli_env, capture_output=True, text=True)
+        assert no_ctl.returncode != 0 and "не отвечает" in no_ctl.stderr, no_ctl.stdout + no_ctl.stderr
+
+        (sa / "bin/soloist").write_text('#!/bin/sh\n[ "$1" = --help ] && exit 0\necho "logged in: no"\n')
+        no_login = subprocess.run(["sh", str(sa / "scripts/soloist-cli"), "restart"],
+                                  env=cli_env, capture_output=True, text=True, check=True)
+        assert "плеер отвечает" in no_login.stdout and "не выполнен" in no_login.stdout, no_login.stdout
+
+    print("PASS Max refusal, YAM key/watchdog exit codes, and CLI restart health checks")
+
+
 if __name__ == "__main__":
     test_c_yam_paths()
     test_shell_yam_layout()
@@ -900,4 +1046,5 @@ if __name__ == "__main__":
     test_standalone_start_migration()
     test_doctor_report()
     test_cli_voice_mode()
+    test_max_refusal_yam_watchdog_and_health()
     print("ALL YAM V2 MODE TESTS PASSED!")

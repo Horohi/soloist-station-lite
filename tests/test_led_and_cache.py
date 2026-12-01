@@ -299,8 +299,21 @@ with tempfile.TemporaryDirectory() as td:
     proc_status_def = subprocess.run(["sh", str(cli_sh), "led", "status"], env=env, capture_output=True, text=True)
     check(proc_status_def.returncode == 0 and "ВКЛЮЧЕНА" in proc_status_def.stdout, "soloist-cli led status defaults to ON white")
 
-    proc_clean = subprocess.run(["sh", str(cli_sh), "clean"], env=env, capture_output=True, text=True)
+    local_tmp = pathlib.Path(td) / "local_tmp"
+    local_tmp.mkdir()
+    foreign_tar = local_tmp / "user-backup.tar.gz"
+    foreign_tar.write_text("keep user file\n", encoding="utf-8")
+    soloist_tar = local_tmp / "soloist-station-lite.tar.gz"
+    soloist_tar.write_text("clean soloist tarball\n", encoding="utf-8")
+    soloist_upd = local_tmp / "soloist_update_123"
+    soloist_upd.mkdir()
+    (soloist_upd / "x").write_text("tmp\n", encoding="utf-8")
+    env_clean = dict(env, SOLOIST_LOCAL_TMP_DIR=str(local_tmp))
+    proc_clean = subprocess.run(["sh", str(cli_sh), "clean"], env=env_clean, capture_output=True, text=True)
     check(proc_clean.returncode == 0, "soloist-cli clean executes successfully")
+    check(foreign_tar.exists(), "soloist clean preserves unrelated user .tar.gz archives")
+    check(not soloist_tar.exists() and not soloist_upd.exists(), "soloist clean removes soloist temporary archives")
+    check("/bkupgrade" not in cli_sh.read_text(encoding="utf-8"), "soloist clean does not touch /bkupgrade OTA files")
 
 def slice_between(txt: str, start: str, end: str) -> str:
     s = txt.find(start)

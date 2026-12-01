@@ -101,14 +101,21 @@ INIT_EOF
     mount -o remount,ro / 2>/dev/null || true
     trap - EXIT
 
-    if [ -x "$PKG_SHARE/scripts/yam-init.sh" ]; then
-        YAM_ROOT="$YAM_ROOT" YAM_PKG="${YAM_PKG:-}" YAM_ETC="$YAM_ETC" YAM_VAR="$YAM_VAR" YAM_RUN="$YAM_RUN" \
-            sh "$PKG_SHARE/scripts/yam-init.sh" restart || true
+    _cfg_key=""
+    if [ -r "$CONF_DIR/config.env" ]; then
+        _cfg_key=$(LC_ALL=C awk -F= '/^[ \t]*API_KEY=/{
+            v=$2; sub(/[ \t]*#.*/, "", v); gsub(/["'\'' \t\r]/, "", v); val=v
+        } END { print val }' "$CONF_DIR/config.env" 2>/dev/null || true)
     fi
 
-    if grep -q '^API_KEY=""' "$CONF_DIR/config.env" 2>/dev/null; then
-        echo "[horohi/soloist] Запустите интерактивную настройку: soloist setup"
-        echo "[horohi/soloist] (или вручную пропишите API_KEY в $CONF_DIR/config.env и выполните: soloist restart)"
+    if [ -n "$_cfg_key" ] && [ "$_cfg_key" != "dummy" ]; then
+        if [ -x "$PKG_SHARE/scripts/yam-init.sh" ]; then
+            YAM_ROOT="$YAM_ROOT" YAM_PKG="${YAM_PKG:-}" YAM_ETC="$YAM_ETC" YAM_VAR="$YAM_VAR" YAM_RUN="$YAM_RUN" \
+                sh "$PKG_SHARE/scripts/yam-init.sh" restart || true
+        fi
+    else
+        echo "[horohi/soloist] Установлено, требуется ключ Soloist. Запустите: soloist setup"
+        echo "[horohi/soloist] (или пропишите API_KEY в $CONF_DIR/config.env и выполните: soloist restart)"
     fi
 fi
 

@@ -69,7 +69,45 @@ fi
         assert "# BEGIN SOLOIST SPOTIFY PROXY" in selected
 
         health.write_text("")
+        before_fail_inode = hosts.stat().st_ino
         assert invoke().returncode != 0 and hosts.read_text() == selected
+        assert hosts.stat().st_ino == before_fail_inode
+
+        # While probing direct route, existing hosts proxy entry must remain intact (no temporary wipe).
+        pause_direct_env = {**env, "TEST_PAUSE_IP": "direct",
+                            "TEST_STARTED": str(tmp / "dstarted"), "TEST_RELEASE": str(tmp / "drelease")}
+        dchild = subprocess.Popen(["sh", str(HELPER), "check"], env=pause_direct_env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not (tmp / "dstarted").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (tmp / "dstarted").exists(), "direct probe did not start"
+            assert hosts.read_text() == selected and hosts.stat().st_ino == before_fail_inode
+            (tmp / "drelease").touch()
+            dchild.communicate(timeout=5)
+            assert dchild.returncode != 0 and hosts.read_text() == selected
+        finally:
+            if dchild.poll() is None:
+                dchild.kill()
+                dchild.wait()
+
+        # Upstream DNS nslookup path resolves direct IPs excluding dead proxy before clearing hosts.
+        resolv_conf = tmp / "resolv.conf"
+        resolv_conf.write_text("nameserver 1.1.1.1\n")
+        fake_nslookup = tmp / "nslookup"
+        fake_nslookup.write_text(
+            "#!/bin/sh\n"
+            "printf 'Server: 1.1.1.1\\nAddress 1: 1.1.1.1\\n\\n"
+            "Name: %s\\nAddress 1: 37.221.93.141\\nAddress 2: 198.51.100.10\\n' \"$1\"\n"
+        )
+        fake_nslookup.chmod(0o755)
+        health.write_text("198.51.100.10\n")
+        dns_env = {**env, "SOLOIST_RESOLV_CONF": str(resolv_conf), "SOLOIST_NET_NSLOOKUP": str(fake_nslookup),
+                   "SOLOIST_NET_RESOLVE_DIRECT": "1"}
+        dns_res = subprocess.run(["sh", str(HELPER), "check"], env=dns_env, text=True, capture_output=True, check=True)
+        assert "Cleared dead Spotify proxy 37.221.93.141" in dns_res.stdout, dns_res.stdout
+        assert "api.spotify.com" not in hosts.read_text()
 
         # Half-broken proxy (api works, accounts fails) must be replaced.
         hosts.write_text(legacy)

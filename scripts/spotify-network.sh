@@ -37,6 +37,59 @@ probe_endpoint() {
     esac
 }
 
+read_dns_server() {
+    awk '/^[[:space:]]*nameserver[[:space:]]+([0-9]+\.){3}[0-9]+([[:space:]]|$)/ {
+        print $2
+        exit
+    }' "${SOLOIST_RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null
+}
+
+resolve_direct_ip() {
+    _host=$1
+    _exclude=${2:-}
+    _nslookup="${SOLOIST_NET_NSLOOKUP:-nslookup}"
+    _dns=$(read_dns_server)
+    if [ -n "$_dns" ]; then
+        _out=$("$_nslookup" "$_host" "$_dns" 2>/dev/null || true)
+    else
+        _out=$("$_nslookup" "$_host" 2>/dev/null || true)
+    fi
+    printf '%s\n' "$_out" | awk -v excl="$_exclude" '
+        function is_ipv4(s,   a, n, i) {
+            n = split(s, a, ".")
+            if (n != 4) return 0
+            for (i = 1; i <= 4; i++) if (a[i] !~ /^[0-9]+$/ || a[i] + 0 > 255) return 0
+            return 1
+        }
+        /^Name:/ { in_ans = 1; next }
+        in_ans && /^Address(es)?([[:space:]]+[0-9]+)?:/ {
+            for (i = 2; i <= NF; i++) {
+                cand = $i
+                sub(/[:#][0-9]+$/, "", cand)
+                if (is_ipv4(cand) && cand != excl) {
+                    print cand
+                    exit 0
+                }
+            }
+        }
+    '
+}
+
+probe_direct() {
+    _exclude=${1:-}
+    if [ "$HOSTS_FILE" != /etc/hosts ] && [ -z "${SOLOIST_RESOLV_CONF:-}" ] && [ "${SOLOIST_NET_RESOLVE_DIRECT:-0}" != 1 ]; then
+        probe
+        return $?
+    fi
+    _ip_api=$(resolve_direct_ip api.spotify.com "$_exclude")
+    _ip_acc=$(resolve_direct_ip accounts.spotify.com "$_exclude")
+    _ip_spc=$(resolve_direct_ip spclient.wg.spotify.com "$_exclude")
+    [ -n "$_ip_api" ] && [ -n "$_ip_acc" ] && [ -n "$_ip_spc" ] || return 1
+    probe_endpoint "$_ip_api" api.spotify.com 'https://api.spotify.com/v1/me' '|200|401|' &&
+    probe_endpoint "$_ip_acc" accounts.spotify.com 'https://accounts.spotify.com/api/token' '|200|400|401|405|' &&
+    probe_endpoint "$_ip_spc" spclient.wg.spotify.com 'https://spclient.wg.spotify.com/' '|200|401|404|'
+}
+
 probe() {
     ip=${1:-}
     probe_endpoint "$ip" api.spotify.com 'https://api.spotify.com/v1/me' '|200|401|' &&
@@ -141,12 +194,12 @@ check() {
     done
     if [ -n "$existing" ]; then
         [ "$(read_mode)" = auto ] || return 0
-        if write_hosts ''; then
-            if probe; then
+        if probe_direct "$existing"; then
+            [ "$(read_mode)" = auto ] || return 0
+            if write_hosts ''; then
                 echo "[network] Cleared dead Spotify proxy $existing; direct network reaches Spotify."
                 return 0
             fi
-            [ "$(read_mode)" != auto ] || write_hosts "$existing" >/dev/null 2>&1 || true
         fi
     fi
     echo '[network] No Spotify proxy passed the check; existing entries are unchanged.' >&2

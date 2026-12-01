@@ -136,12 +136,18 @@ find_live_pid() {
         case "$_exe" in
             */busybox|*/sh|*/ash|*/dash|*/bash) continue ;;
         esac
+        _cmd=$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)
+        if [ "$_proc" = "soloist" ]; then
+            case " $_cmd " in
+                *" ctl "*|*" --help "*) continue ;;
+            esac
+        fi
         _comm=$(cat "/proc/$_p/comm" 2>/dev/null || true)
         if [ "$_comm" = "$_proc" ]; then
             printf '%s\n' "$_p"
             return 0
         elif [ "$_proc" = "soloist" ] && [ "$_comm" = "ld-linux-aarch6" ]; then
-            case "$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)" in
+            case "$_cmd" in
                 *soloist*) printf '%s\n' "$_p"; return 0 ;;
             esac
         fi
@@ -172,6 +178,11 @@ cmd_status() {
         printf "  Soloist Daemon: ${GREEN}RUNNING${NC} (PID: %s, RAM: %s MB)\n" "$SOLO_PID" "$RSS_MB"
     else
         printf "  Soloist Daemon: ${RED}STOPPED${NC}\n"
+        _st_cfg="$CONF_DIR/config.env"
+        [ "$IS_YAM" = 1 ] || _st_cfg="$INSTALL_DIR/start.sh"
+        if ! doctor_has_key "$_st_cfg" API_KEY; then
+            printf "  Состояние:      ${YELLOW}Установлено, требуется ключ Soloist (запустите: soloist setup)${NC}\n"
+        fi
     fi
 
     # Bridge daemon
@@ -646,28 +657,76 @@ cmd_led() {
     esac
 }
 
+verify_player_health() {
+    HEALTH_PLAYER_OK=0
+    HEALTH_LOGIN_STATE="unknown"
+    [ -x "$INSTALL_DIR/bin/soloist" ] || return 0
+    _h_try=0
+    _h_max="${SOLOIST_HEALTH_RETRIES:-6}"
+    _h_out=""
+    while [ "$_h_try" -lt "$_h_max" ]; do
+        _h_out=$(run_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        if [ -n "$_h_out" ]; then
+            HEALTH_PLAYER_OK=1
+            case "$_h_out" in
+                *'logged in: yes'*) HEALTH_LOGIN_STATE="yes" ;;
+                *'logged in: no'*)  HEALTH_LOGIN_STATE="no" ;;
+            esac
+            return 0
+        fi
+        _h_try=$((_h_try + 1))
+        [ "$_h_try" -ge "$_h_max" ] || sleep "${SOLOIST_HEALTH_DELAY:-0.5}"
+    done
+    return 0
+}
+
+report_post_start_health() {
+    verify_player_health
+    if [ "$HEALTH_PLAYER_OK" != 1 ]; then
+        printf "${RED}Служба запущена, но плеер не отвечает на 127.0.0.1:9090 (проверьте: soloist status и soloist logs).${NC}\n" >&2
+        return 1
+    fi
+    printf "${GREEN}Служба запущена, плеер отвечает.${NC}\n"
+    case "$HEALTH_LOGIN_STATE" in
+        yes) printf "  Вход в Spotify: ${GREEN}выполнен${NC}\n" ;;
+        no)  printf "  Вход в Spotify: ${YELLOW}не выполнен (выберите колонку в Spotify или проверьте API Key/сеть)${NC}\n" ;;
+        *)   printf "  Вход в Spotify: ${YELLOW}неизвестен (проверьте: soloist status)${NC}\n" ;;
+    esac
+    return 0
+}
+
 cmd_restart() {
     printf "Перезапуск Spotify Soloist...\n"
+    _rc=0
     if [ "$IS_YAM" = 1 ]; then
         YAM_ROOT="$YAM_ROOT" YAM_VAR="${YAM_VAR:-$YAM_ROOT/var}" YAM_ETC="${YAM_ETC:-$YAM_ROOT/etc}" \
-            sh "$INSTALL_DIR/scripts/yam-init.sh" restart
+            sh "$INSTALL_DIR/scripts/yam-init.sh" restart || _rc=$?
     else
-        "$INSTALL_DIR/stop.sh" >/dev/null 2>&1 || true
-        sleep 1
-        sh "$INSTALL_DIR/start.sh"
+        [ ! -x "$INSTALL_DIR/stop.sh" ] || "$INSTALL_DIR/stop.sh" >/dev/null 2>&1 || true
+        sleep "${SOLOIST_RESTART_DELAY:-1}"
+        sh "$INSTALL_DIR/start.sh" || _rc=$?
     fi
-    printf "${GREEN}Готово! Служба перезапущена.${NC}\n"
+    if [ "$_rc" != 0 ]; then
+        printf "${RED}Ошибка запуска службы Soloist (код %s). Проверьте: soloist status и soloist logs${NC}\n" "$_rc" >&2
+        return "$_rc"
+    fi
+    report_post_start_health
 }
 
 cmd_start() {
     printf "Запуск Spotify Soloist...\n"
+    _rc=0
     if [ "$IS_YAM" = 1 ]; then
         YAM_ROOT="$YAM_ROOT" YAM_VAR="${YAM_VAR:-$YAM_ROOT/var}" YAM_ETC="${YAM_ETC:-$YAM_ROOT/etc}" \
-            sh "$INSTALL_DIR/scripts/yam-init.sh" start
+            sh "$INSTALL_DIR/scripts/yam-init.sh" start || _rc=$?
     else
-        sh "$INSTALL_DIR/start.sh"
+        sh "$INSTALL_DIR/start.sh" || _rc=$?
     fi
-    printf "${GREEN}Запущено.${NC}\n"
+    if [ "$_rc" != 0 ]; then
+        printf "${RED}Ошибка запуска службы Soloist (код %s). Проверьте: soloist status и soloist logs${NC}\n" "$_rc" >&2
+        return "$_rc"
+    fi
+    report_post_start_health
 }
 
 cmd_stop() {
@@ -701,14 +760,17 @@ cmd_logs() {
 }
 
 cmd_clean() {
-    printf "${BOLD}Очистка временных файлов и мусора...${NC}\n"
+    printf "${BOLD}Очистка временных файлов и мусора Soloist...${NC}\n"
     SPACE_BEFORE=$(df /data | awk 'NR==2 {print $4}')
+    _local_tmp="${SOLOIST_LOCAL_TMP_DIR:-/data/local/tmp}"
 
-    # 1. Clean installer leftover in /data/local/tmp
-    rm -rf /data/local/tmp/soloist_update* /data/local/tmp/*.tar.gz 2>/dev/null || true
+    # 1. Clean only Soloist installer/update leftovers
+    rm -rf "$_local_tmp"/soloist_update* "$_local_tmp/soloist-station-lite" \
+        "$_local_tmp"/soloist-station-lite*.tar.gz \
+        /tmp/soloist_update* /tmp/soloist-tui.* /tmp/soloist-install-tui.* 2>/dev/null || true
 
-    # 2. Clean bloated logs in /tmp
-    for l in /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log /tmp/soloist-library.log; do
+    # 2. Trim bloated Soloist logs in /tmp
+    for l in /tmp/soloist.log /tmp/soloist-bridge.log /tmp/soloist-search.log /tmp/soloist-library.log /tmp/soloist-network.log; do
         if [ -f "$l" ]; then
             tail -n 100 "$l" > "$l.tmp" 2>/dev/null && mv "$l.tmp" "$l" 2>/dev/null || true
         fi
@@ -721,13 +783,10 @@ cmd_clean() {
         find "$CACHE_DIR/cache" -type f -mmin +1 -exec rm -f {} + 2>/dev/null || true
     fi
 
-    # 4. Clean update leftovers in /bkupgrade
-    rm -f /bkupgrade/update_* /bkupgrade/ota/* /bkupgrade/uImage* 2>/dev/null || true
-
-    # 5. Clean bak files
+    # 4. Clean Soloist bak/tmp files
     rm -f "$INSTALL_DIR"/*.bak "$INSTALL_DIR"/*.tmp 2>/dev/null || true
 
-    # 6. Ensure Storage cache lives in RAM tmpfs to protect flash memory
+    # 5. Ensure Storage cache lives in RAM tmpfs to protect flash memory
     mkdir -p "$CACHE_DIR/Storage" "$DATA_ROOT/cache"
     if [ ! -L "$DATA_ROOT/cache/Storage" ]; then
         rm -rf "$DATA_ROOT/cache/Storage" 2>/dev/null || true
@@ -1283,7 +1342,7 @@ EOF
 
     if [ "${SOLOIST_SETUP_NO_RESTART:-0}" != 1 ]; then
         printf "\n"
-        cmd_restart
+        cmd_restart || return $?
     fi
     printf "\nПроверить работу: ${CYAN}soloist status${NC}\n"
 }

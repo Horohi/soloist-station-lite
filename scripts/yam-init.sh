@@ -58,9 +58,9 @@ pid_alive() {
 
 run_detached() {
     if command -v setsid >/dev/null 2>&1; then
-        setsid "$@" </dev/null
+        exec setsid "$@" </dev/null
     else
-        "$@" </dev/null
+        exec "$@" </dev/null
     fi
 }
 
@@ -69,10 +69,32 @@ stop_daemons() {
         sh "$PKG_SHARE/scripts/stop.sh" >/dev/null 2>&1 || true
 }
 
+read_configured_api_key() {
+    _k=""
+    if [ -r "$CONF_DIR/config.env" ]; then
+        _k=$(LC_ALL=C awk -F= '/^[ \t]*API_KEY=/{
+            v=$2; sub(/[ \t]*#.*/, "", v); gsub(/["'\'' \t\r]/, "", v); val=v
+        } END { print val }' "$CONF_DIR/config.env" 2>/dev/null || true)
+    fi
+    _legacy_start="${SOLOIST_LEGACY_START_FILE:-/data/opt/soloist/start.sh}"
+    if [ -z "$_k" ] && [ -r "$_legacy_start" ]; then
+        _k=$(grep -o 'API_KEY="[^"]*"' "$_legacy_start" 2>/dev/null | head -n 1 | cut -d'"' -f2 || true)
+    fi
+    [ -n "$_k" ] && [ "$_k" != "dummy" ]
+}
+
 start_daemons() {
     mkdir -p "$CONF_DIR" "$DATA_ROOT/requests" "$DATA_ROOT/cache" "$CACHE_DIR/cache" "$CACHE_DIR/Storage"
     chmod 700 "$DATA_ROOT/requests" 2>/dev/null || true
-    if pid_alive "$DATA_ROOT/soloist.pid" soloist && pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; then
+
+    if ! read_configured_api_key; then
+        stop_daemons
+        echo "[yam-init] Установлено, требуется ключ Soloist. Запустите: soloist setup" >&2
+        return 2
+    fi
+
+    if pid_alive "$DATA_ROOT/soloist.pid" soloist &&
+       { [ ! -x "$PKG_SHARE/bin/soloist-bridge" ] || pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; }; then
         echo "[yam-init] Soloist and Bridge are already running."
         return 0
     fi
@@ -90,7 +112,23 @@ start_daemons() {
         sh "$PKG_SHARE/scripts/soloist-service.sh" >/tmp/soloist.log 2>&1 &
     echo $! > "$DATA_ROOT/soloist.pid"
 
-    sleep 1
+    _s_wait=0
+    _s_alive=0
+    while [ "$_s_wait" -lt 10 ]; do
+        sleep "${SOLOIST_START_SETTLE:-0.3}"
+        if pid_alive "$DATA_ROOT/soloist.pid" soloist; then
+            _s_alive=1
+            break
+        fi
+        _sp_chk=$(cat "$DATA_ROOT/soloist.pid" 2>/dev/null || true)
+        [ -n "$_sp_chk" ] && kill -0 "$_sp_chk" 2>/dev/null || break
+        _s_wait=$((_s_wait + 1))
+    done
+    if [ "$_s_alive" != 1 ]; then
+        echo "[yam-init] Soloist failed to start (check /tmp/soloist.log)." >&2
+        stop_daemons
+        return 1
+    fi
 
     if [ -x "$PKG_SHARE/bin/soloist-bridge" ]; then
         run_detached env \
@@ -101,6 +139,23 @@ start_daemons() {
             YAM_RUN="$YAM_RUN" \
             "$PKG_SHARE/bin/soloist-bridge" >/tmp/soloist-bridge.log 2>&1 &
         echo $! > "$DATA_ROOT/bridge.pid"
+        _b_wait=0
+        _b_alive=0
+        while [ "$_b_wait" -lt 10 ]; do
+            sleep "${SOLOIST_BRIDGE_SETTLE:-0.2}"
+            if pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; then
+                _b_alive=1
+                break
+            fi
+            _bp_chk=$(cat "$DATA_ROOT/bridge.pid" 2>/dev/null || true)
+            [ -n "$_bp_chk" ] && kill -0 "$_bp_chk" 2>/dev/null || break
+            _b_wait=$((_b_wait + 1))
+        done
+        if [ "$_b_alive" != 1 ]; then
+            echo "[yam-init] Soloist Bridge failed to start (check /tmp/soloist-bridge.log)." >&2
+            stop_daemons
+            return 1
+        fi
     fi
 
     # Keep tmpfs cache bounded against BusyBox memory pressure
@@ -138,27 +193,40 @@ start_daemons() {
         _ld="$_lib/ld-linux-aarch64.so.1"
         for i in 1 2 3 4 5; do
             sleep 2
+            _sp=$(cat "$2/soloist.pid" 2>/dev/null || true)
+            [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null || break
             if [ -x "$_ld" ] && ! LD_LIBRARY_PATH="$_lib" "$_bin" --help >/dev/null 2>&1; then
                 LD_LIBRARY_PATH="$_lib" "$_ld" --library-path "$_lib" --argv0 "$_bin" "$_bin" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 && break
             else
                 LD_LIBRARY_PATH="$_lib" "$_bin" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 && break
             fi
         done
-    ' sh "$PKG_SHARE" >/dev/null 2>&1 &
+    ' sh "$PKG_SHARE" "$DATA_ROOT" >/dev/null 2>&1 &
 }
 
 run_foreground() {
     trap 'stop_daemons; exit 0' HUP INT TERM
-    start_daemons
-    while pid_alive "$DATA_ROOT/soloist.pid" soloist && pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; do
-        sleep 5
+    if ! read_configured_api_key; then
+        stop_daemons
+        echo "[yam-init] Установлено, требуется ключ Soloist. Запустите: soloist setup" >&2
+        exit 0
+    fi
+    start_daemons || { stop_daemons; exit 1; }
+    _bridge_expected=0
+    [ ! -x "$PKG_SHARE/bin/soloist-bridge" ] || _bridge_expected=1
+    while pid_alive "$DATA_ROOT/soloist.pid" soloist &&
+          { [ "$_bridge_expected" != 1 ] || pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; }; do
+        sleep "${SOLOIST_WATCHDOG_SLEEP:-5}"
     done
+    echo "[yam-init] Один из процессов Soloist завершился аварийно; остановка службы." >&2
     stop_daemons
+    exit 1
 }
 
 case "${1:-start}" in
     start)
         start_daemons
+        exit $?
         ;;
     run)
         run_foreground
@@ -168,8 +236,9 @@ case "${1:-start}" in
         ;;
     restart)
         stop_daemons
-        sleep 1
+        sleep "${SOLOIST_RESTART_DELAY:-1}"
         start_daemons
+        exit $?
         ;;
     status)
         YAM_ROOT="$YAM_ROOT" YAM_VAR="$YAM_VAR" YAM_ETC="$YAM_ETC" YAM_RUN="$YAM_RUN" \

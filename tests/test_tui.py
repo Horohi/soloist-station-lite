@@ -319,9 +319,75 @@ def test_cli_setup_linear_flag():
     print("PASS soloist setup --linear bypasses TUI in TTY mode")
 
 
+def test_reset_defaults_clears_stale_api_conf_and_checks_health():
+    with tempfile.TemporaryDirectory(prefix="soloist-tui-rst-") as d:
+        tmp = pathlib.Path(d)
+        app = tmp / "app"
+        (app / "bin").mkdir(parents=True)
+        (app / "scripts").mkdir(parents=True)
+        (app / "data/requests").mkdir(parents=True)
+        for name in ("soloist-cli", "soloist-tui.sh", "spotify-network.sh", "spotify-search.awk"):
+            shutil.copy2(ROOT / "scripts" / name, app / "scripts" / name)
+        (app / "scripts/soloist-tui.sh").chmod(0o755)
+        (app / "start.sh").write_text('API_KEY="spak_valid_1"\ntrue \\\n    -n "Station" \\\n')
+        (app / "stop.sh").write_text("#!/bin/sh\nexit 0\n")
+        (app / "stop.sh").chmod(0o755)
+        (app / "spotify_api.conf").write_text("LED_VISUALIZER='rainbow'\n")
+        hosts = tmp / "hosts"
+        hosts.write_text("127.0.0.1 localhost\n")
+
+        # 1. Reset LED rainbow -> white while start.sh succeeds & ctl reports logged in: no
+        (app / "bin/soloist").write_text(
+            '#!/bin/sh\n[ "$1" = --help ] && exit 0\necho "logged in: no"\n'
+        )
+        (app / "bin/soloist").chmod(0o755)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "INSTALL_DIR": str(app),
+            "SOLOIST_HOSTS_FILE": str(hosts),
+            "SOLOIST_NET_CANDIDATES": "5.175.161.40",
+            "SOLOIST_RESTART_DELAY": "0",
+            "SOLOIST_HEALTH_RETRIES": "1",
+            "SOLOIST_HEALTH_DELAY": "0",
+        }
+        with PtySession(["sh", str(app / "scripts/soloist-cli"), "setup"], env) as p:
+            p.read_until(r"8\.\s+Выход", "rst_main")
+            p.clear(); p.send("6")
+            p.read_until(r"\[rainbow\]", "rst_adv_init")
+            p.clear(); p.send("4")  # Reset defaults
+            p.read_until(r"\[white\]", "rst_adv_done")
+            p.clear(); p.send("q")
+            p.read_until(r"8\.\s+Выход", "rst_back")
+            p.clear(); p.send("7")
+            p.read_until(r"\[Enter\] Сохранить и перезапустить", "rst_confirm")
+            p.clear(); p.send("\r")
+            done = p.read_until(r"\[q\] Выйти", "rst_done")
+            assert "=== Настройка успешно завершена! ===" in done, done
+            assert "Вход в Spotify:           не выполнен" in done, done
+            p.send("q")
+            assert p.wait() == 0
+        assert not (app / "spotify_api.conf").exists(), "Stale spotify_api.conf was not removed on reset to defaults!"
+
+        # 2. Failed start.sh must NOT report success in TUI
+        (app / "start.sh").write_text('#!/bin/sh\nAPI_KEY="spak_valid_1"\ntrue \\\n    -n "Station" \\\n&& exit 1\n')
+        with PtySession(["sh", str(app / "scripts/soloist-cli"), "setup"], env) as p:
+            p.read_until(r"8\.\s+Выход", "fail_main")
+            p.clear(); p.send("7")
+            p.read_until(r"\[Enter\] Сохранить и перезапустить", "fail_confirm")
+            p.clear(); p.send("\r")
+            bad = p.read_until(r"\[q\] Выйти", "fail_done")
+            assert "Настройка успешно завершена" not in bad, bad
+            assert "не запустилась" in bad and "плеер не отвечает" in bad, bad
+            p.send("q")
+            assert p.wait() == 0
+
+    print("PASS TUI clears stale spotify_api.conf on reset and verifies post-restart player health")
+
+
 if __name__ == "__main__":
     test_syntax_and_no_demo_code()
     test_yam_setup_tui_with_oauth()
     test_install_export_and_cancel()
     test_cli_setup_linear_flag()
+    test_reset_defaults_clears_stale_api_conf_and_checks_health()
     print("ALL TUI TESTS PASSED!")

@@ -21,6 +21,15 @@ done
 
 echo "=== Spotify Soloist Universal Installer for Yandex Station (aarch64) ==="
 
+GETPROP_BIN="${SOLOIST_GETPROP_BIN:-/system/bin/getprop}"
+if [ -x "$GETPROP_BIN" ] &&
+   [ "$("$GETPROP_BIN" ro.product.device 2>/dev/null || true)" = "yandexstation_2" ]; then
+    echo "ERROR: Обнаружена Яндекс Станция Макс (Android / yandexstation_2)." >&2
+    echo "Linux-установщик несовместим со Станцией Макс и может перезаписать Android-адаптацию в /data/opt/soloist." >&2
+    echo "Используйте отдельный Android-комплект для Станции Макс." >&2
+    exit 1
+fi
+
 # 1. Root check
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: Этот скрипт должен выполняться от root на колонке!" >&2
@@ -192,8 +201,8 @@ case "$DT_COMPAT" in
 esac
 
 echo "Определена модель: $DETECTED_MODEL ($ARCH)"
-if [ -x /system/bin/getprop ]; then
-    echo "Внимание: обнаружен Android. Поддержка аудио на Station Max требует отдельного моста и не подтверждается обычным установщиком."
+if [ -x "$GETPROP_BIN" ]; then
+    echo "Внимание: обнаружен Android. Поддержка аудио на Android-станциях требует отдельного комплекта и не подтверждается обычным Linux-установщиком."
 fi
 
 if [ -z "${DEVICE_NAME:-}" ]; then
@@ -515,14 +524,43 @@ fi
 # Make rootfs read-only again
 mount -o remount,ro / 2>/dev/null || true
 
-# 12. Start service
+# 12. Start service and verify player health
 echo "Запуск службы..."
-"$INSTALL_DIR/start.sh"
-sleep 2
+_start_rc=0
+"$INSTALL_DIR/start.sh" || _start_rc=$?
+if [ "$_start_rc" != 0 ]; then
+    echo "ERROR: Служба Soloist завершилась с ошибкой при запуске (код $_start_rc). Проверьте: soloist logs" >&2
+    exit "$_start_rc"
+fi
+
+_ctl_status=""
+_ctl_try=0
+_ld_so="$INSTALL_DIR/lib64/ld-linux-aarch64.so.1"
+while [ "$_ctl_try" -lt "${SOLOIST_HEALTH_RETRIES:-6}" ]; do
+    if [ -x "$_ld_so" ] && ! LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" --help >/dev/null 2>&1; then
+        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$_ld_so" --library-path "$INSTALL_DIR/lib64" --argv0 "$INSTALL_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+    else
+        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+    fi
+    [ -n "$_ctl_status" ] && break
+    _ctl_try=$((_ctl_try + 1))
+    sleep "${SOLOIST_HEALTH_DELAY:-0.5}"
+done
+
+if [ -z "$_ctl_status" ]; then
+    echo "ERROR: Служба запущена, но плеер не отвечает на 127.0.0.1:9090. Проверьте: soloist status и soloist logs" >&2
+    exit 1
+fi
 
 echo ""
 echo "=== Установка успешно завершена! ==="
 echo "Имя устройства в Spotify: $DEVICE_NAME"
+echo "Состояние плеера:         отвечает (127.0.0.1:9090)"
+case "$_ctl_status" in
+    *'logged in: yes'*) echo "Вход в Spotify:           выполнен" ;;
+    *'logged in: no'*)  echo "Вход в Spotify:           не выполнен (выберите колонку в Spotify или проверьте API Key/сеть)" ;;
+    *)                  echo "Вход в Spotify:           неизвестен (проверьте: soloist status)" ;;
+esac
 echo ""
 echo "Управление голосом:"
 echo "  • «Алиса, включи [трек / артиста / дэйлист]»       -> Поиск и запуск в Spotify"
