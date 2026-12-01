@@ -49,7 +49,7 @@ yam install horohi/soloist
 # Или установка скачанного пакета из Releases
 yam install horohi-soloist-<версия>-<платформа>.yampkg
 
-# Интерактивная первичная настройка
+# Интерактивный TUI-мастер настройки
 soloist setup
 ```
 
@@ -64,7 +64,7 @@ adb push soloist-station-lite /data/local/tmp/soloist-station-lite
 adb shell "cd /data/local/tmp/soloist-station-lite && sh ./install.sh"
 ```
 
-Ключ и имя устройства можно передать сразу аргументами: `sh ./install.sh <API_KEY> "<Имя устройства>"`.
+При запуске в интерактивном терминале открывается TUI-установщик (с пошаговой настройкой ключей, OAuth, избранного, сети, LED и режима голоса). Ключ и имя устройства по-прежнему можно передать напрямую: `sh ./install.sh <API_KEY> "<Имя устройства>"` (или использовать `--linear`).
 
 ### Подключение в Spotify
 
@@ -72,7 +72,7 @@ adb shell "cd /data/local/tmp/soloist-station-lite && sh ./install.sh"
 
 ## Настройка
 
-Основную конфигурацию выполняет мастер `soloist setup`:
+Основную конфигурацию выполняет TUI-мастер `soloist setup` (линейный режим для скриптов: `soloist setup --linear`):
 
 - **Ключ Soloist и имя устройства:** сохраняются в `/data/yam/etc/horohi.soloist/config.env` (YAM v2) или `/data/opt/soloist/start.sh` (Standalone).
 - **Spotify Web API (`spotify_api.conf`):** `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, опционально рынок `SPOTIFY_MARKET="DE"`, цвет эквалайзера `LED_VISUALIZER`, переключатель анимаций `LED_ANIMATIONS="on"|"off"` и стартовый режим `VOICE_MODE="spotify"|"yandex"|"remote"` (пример — `spotify_api.conf.example`). В Developer Dashboard укажите Redirect URI `http://127.0.0.1:8888/callback`.
@@ -141,7 +141,7 @@ adb shell "cd /data/local/tmp/soloist-station-lite && sh ./install.sh"
 
 | Команда | Назначение |
 | --- | --- |
-| `soloist setup` | Мастер настройки ключей, имени колонки, избранного и прокси |
+| `soloist setup [--linear]` | TUI-мастер настройки ключей, OAuth, избранного, прокси, LED и режима голоса |
 | `soloist auth [status\|off]` | Подключение/отключение OAuth Spotify для лайков и «Любимых треков» |
 | `soloist status` | Статус версии, плеера, моста, OAuth, сессии Spotify, памяти и трека |
 | `soloist network [status\|auto\|off\|check]` | Статус и управление встроенным SNI-прокси для Spotify |

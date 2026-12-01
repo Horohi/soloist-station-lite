@@ -83,7 +83,7 @@ cmd_help() {
     printf "${BOLD}${GREEN}Spotify Soloist CLI для Яндекс Станции${NC}\n"
     printf "Использование: ${CYAN}soloist <команда>${NC}\n\n"
     printf "${BOLD}Команды управления:${NC}\n"
-    printf "  ${CYAN}setup${NC}        Интерактивный мастер настройки ключей API, имени колонки и SNI-прокси\n"
+    printf "  ${CYAN}setup${NC} [--linear]  Мастер настройки (TUI на терминале или линейный режим)\n"
     printf "  ${CYAN}auth${NC} [status|off]  Подключить OAuth Spotify (лайки и «Любимые треки»)\n"
     printf "  ${CYAN}status${NC}       Статус плеера, моста, памяти, подсветки и текущего трека\n"
     printf "  ${CYAN}network${NC} [status|auto|off|check]  Управление SNI-прокси Spotify\n"
@@ -798,7 +798,7 @@ cmd_update() {
         exit 1
     fi
     for required in bin/soloist bin/soloist-bridge bin/curl lib64/ld-linux-aarch64.so.1 \
-                    scripts/soloist-cli scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/spotify-library.sh scripts/stop.sh scripts/status.sh \
+                    scripts/soloist-cli scripts/soloist-tui.sh scripts/control.sh scripts/request_state.sh scripts/search_and_play.sh scripts/spotify-library.sh scripts/stop.sh scripts/status.sh \
                     scripts/soloist-ram-guard.sh scripts/migrate-standalone-guard.sh scripts/migrate-standalone-start.sh; do
         if ! grep -Fx "./$required" "$UPDATE_DIR/files" >/dev/null &&
            ! grep -Fx "$required" "$UPDATE_DIR/files" >/dev/null; then
@@ -978,6 +978,30 @@ HOSTS_EOF
 }
 
 cmd_setup() {
+    _use_linear=0
+    _force_tui=0
+    for _arg in "$@"; do
+        case "$_arg" in
+            --linear) _use_linear=1 ;;
+            --tui)    _force_tui=1 ;;
+            *)
+                printf 'Использование: soloist setup [--linear]\n' >&2
+                return 2
+                ;;
+        esac
+    done
+    if [ "${SOLOIST_SETUP_LINEAR:-0}" = 1 ]; then
+        _use_linear=1
+    fi
+    if [ "$_use_linear" != 1 ] && [ -f "$INSTALL_DIR/scripts/soloist-tui.sh" ] &&
+       { [ "$_force_tui" = 1 ] || { [ -t 0 ] && [ -t 1 ]; }; }; then
+        SOLOIST_BASE_DIR="$INSTALL_DIR" SOLOIST_CONF_DIR="$CONF_DIR" \
+            SOLOIST_DATA_ROOT="$DATA_ROOT" SOLOIST_IS_YAM="$IS_YAM" \
+            SOLOIST_YAM_ROOT="${YAM_ROOT:-/data/yam}" \
+            sh "$INSTALL_DIR/scripts/soloist-tui.sh" --setup
+        return $?
+    fi
+
     if [ -x /system/bin/getprop ]; then
         printf "Внимание: обнаружен Android. Для Station Max может понадобиться отдельный аудиомост.\n"
     fi
@@ -1322,7 +1346,8 @@ cmd_auth() {
 # Main entrypoint
 case "${1:-}" in
     setup|configure|wizard)
-        cmd_setup
+        shift
+        cmd_setup "$@"
         ;;
     auth)
         shift

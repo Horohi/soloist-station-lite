@@ -523,7 +523,7 @@ esac
 
         payload = tmp / "payload"
         for path in ("bin/soloist", "bin/soloist-bridge", "bin/curl", "lib64/ld-linux-aarch64.so.1",
-                     "scripts/soloist-cli", "scripts/control.sh", "scripts/request_state.sh",
+                     "scripts/soloist-cli", "scripts/soloist-tui.sh", "scripts/control.sh", "scripts/request_state.sh",
                      "scripts/search_and_play.sh", "scripts/spotify-library.sh", "scripts/stop.sh", "scripts/status.sh",
                      "scripts/soloist-ram-guard.sh", "scripts/migrate-standalone-guard.sh",
                      "scripts/migrate-standalone-start.sh"):

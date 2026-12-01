@@ -6,6 +6,19 @@ set -e
 export PATH="/bin:/usr/bin:/sbin:/usr/sbin:$PATH"
 unset LD_LIBRARY_PATH LD_PRELOAD
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+FORCE_TUI=0
+FORCE_LINEAR=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --linear) FORCE_LINEAR=1; shift ;;
+        --tui) FORCE_TUI=1; shift ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
 echo "=== Spotify Soloist Universal Installer for Yandex Station (aarch64) ==="
 
 # 1. Root check
@@ -28,15 +41,55 @@ if [ "$FREE_KB" -lt 35000 ]; then
     exit 1
 fi
 
-# 4. API Key
+USING_TUI=0
 API_KEY="${1:-}"
+DEVICE_NAME="${2:-}"
+CLIENT_ID=""
+CLIENT_SECRET=""
+SAVED_MARKET=""
+TUI_FAVORITES_URI=""
+TUI_FAVORITES_CHANGED=0
+TUI_LED_VISUALIZER="white"
+TUI_LED_ANIMATIONS="on"
+TUI_VOICE_MODE="spotify"
+TUI_OAUTH_ACTION="keep"
+TUI_OAUTH_ACCESS=""
+TUI_OAUTH_REFRESH=""
+TUI_OAUTH_EXPIRES_AT=""
+TUI_OAUTH_ISSUED_AT=""
+TUI_OAUTH_SCOPE=""
+TUI_OAUTH_PROFILE_ID=""
+
+if [ -z "$API_KEY" ] && [ "$FORCE_LINEAR" != 1 ] && [ -f "$SCRIPT_DIR/scripts/soloist-tui.sh" ] &&
+   { [ "$FORCE_TUI" = 1 ] || { [ -t 0 ] && [ -t 1 ]; }; }; then
+    TUI_OUT="/tmp/soloist-install-tui.$$"
+    rm -f "$TUI_OUT"
+    _tui_rc=0
+    SOLOIST_BASE_DIR="$SCRIPT_DIR" SOLOIST_CONF_DIR="/data/opt/soloist" SOLOIST_DATA_ROOT="/data/opt/soloist/data" \
+        sh "$SCRIPT_DIR/scripts/soloist-tui.sh" --install-export "$TUI_OUT" || _tui_rc=$?
+    if [ "$_tui_rc" = 10 ]; then
+        rm -f "$TUI_OUT"
+        echo "Установка отменена."
+        exit 0
+    elif [ "$_tui_rc" != 0 ] || [ ! -s "$TUI_OUT" ]; then
+        rm -f "$TUI_OUT"
+        echo "ERROR: TUI-мастер завершился с ошибкой (код $_tui_rc)." >&2
+        exit 1
+    fi
+    . "$TUI_OUT"
+    rm -f "$TUI_OUT"
+    USING_TUI=1
+fi
+
+if [ "$USING_TUI" != 1 ]; then
+# 4. API Key
 if [ -z "$API_KEY" ]; then
     if [ -f "/data/opt/soloist/start.sh" ]; then
         SAVED_KEY=$(grep -o 'API_KEY="[^"]*"' /data/opt/soloist/start.sh 2>/dev/null | cut -d'"' -f2 || true)
     fi
-    if [ -n "$SAVED_KEY" ] && [ "$SAVED_KEY" != "dummy" ]; then
+    if [ -n "${SAVED_KEY:-}" ] && [ "$SAVED_KEY" != "dummy" ]; then
         API_KEY="$SAVED_KEY"
-        echo "Найден сохранённый API-ключ: ${API_KEY:0:8}..."
+        echo "Найден сохранённый API-ключ: $(printf '%s' "$API_KEY" | cut -c1-8)..."
     else
         echo ""
         echo "Для работы требуется Soloist API Key от Spotify."
@@ -54,18 +107,16 @@ if [ -z "$API_KEY" ]; then
 fi
 
 # 5. Spotify Web API Credentials (for Alice Voice Track Search)
-CLIENT_ID=""
-CLIENT_SECRET=""
-SAVED_MARKET=""
-
 if [ -f "/data/opt/soloist/spotify_api.conf" ]; then
     SAVED_CID=$(grep -o 'SPOTIFY_CLIENT_ID="[^"]*"' /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d'"' -f2 || true)
+    [ -n "${SAVED_CID:-}" ] || SAVED_CID=$(grep -o "SPOTIFY_CLIENT_ID='[^']*'" /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d"'" -f2 || true)
     SAVED_MARKET=$(tr -d "\"'" < /data/opt/soloist/spotify_api.conf |
         sed -n 's/^SPOTIFY_MARKET=\([A-Za-z][A-Za-z]\)$/\1/p' | head -n 1)
     SAVED_SEC=$(grep -o 'SPOTIFY_CLIENT_SECRET="[^"]*"' /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d'"' -f2 || true)
+    [ -n "${SAVED_SEC:-}" ] || SAVED_SEC=$(grep -o "SPOTIFY_CLIENT_SECRET='[^']*'" /data/opt/soloist/spotify_api.conf 2>/dev/null | cut -d"'" -f2 || true)
 fi
 
-if [ -n "$SAVED_CID" ] && [ -n "$SAVED_SEC" ]; then
+if [ -n "${SAVED_CID:-}" ] && [ -n "${SAVED_SEC:-}" ]; then
     CLIENT_ID="$SAVED_CID"
     CLIENT_SECRET="$SAVED_SEC"
     echo "Найдены сохранённые ключи голосового поиска Spotify Web API."
@@ -103,6 +154,7 @@ else
         printf "\033[1;31m***********************************************************************\033[0m\n\n"
         sleep 2
     fi
+fi
 fi
 
 # 6. Model & Device Name Detection
@@ -144,7 +196,9 @@ if [ -x /system/bin/getprop ]; then
     echo "Внимание: обнаружен Android. Поддержка аудио на Station Max требует отдельного моста и не подтверждается обычным установщиком."
 fi
 
-DEVICE_NAME="${2:-$DETECTED_MODEL}"
+if [ -z "${DEVICE_NAME:-}" ]; then
+    DEVICE_NAME="${2:-$DETECTED_MODEL}"
+fi
 
 # These values are written into start.sh inside double quotes: refuse characters that would break it
 case "$API_KEY" in
@@ -161,10 +215,10 @@ sleep 1
 
 # 7. Create directories
 INSTALL_DIR="/data/opt/soloist"
-mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib64" "$INSTALL_DIR/scripts" "$INSTALL_DIR/data" "/tmp/soloist_cache"
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib64" "$INSTALL_DIR/scripts" "$INSTALL_DIR/data/requests" "/tmp/soloist_cache"
+chmod 700 "$INSTALL_DIR/data/requests" 2>/dev/null || true
 
 # 8. Copy files
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 echo "Копирование бинарников и библиотек..."
 cp -f "$SCRIPT_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist"
 if [ -f "$SCRIPT_DIR/bin/soloist-bridge" ]; then
@@ -191,7 +245,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -207,24 +261,79 @@ if [ -f "$SCRIPT_DIR/scripts/soloist-cli" ]; then
     ln -sf "$INSTALL_DIR/bin/soloist-cli" /data/opt/bin/soloistctl 2>/dev/null || true
 fi
 
-printf "v1.5.0\n" > "$INSTALL_DIR/version"
+printf "v1.6.0\n" > "$INSTALL_DIR/version"
 
-# Spotify Search API Credentials
-if [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; then
-    cat << EOF_CONF > "$INSTALL_DIR/spotify_api.conf"
-SPOTIFY_CLIENT_ID="$CLIENT_ID"
-SPOTIFY_CLIENT_SECRET="$CLIENT_SECRET"
-EOF_CONF
-    if [ -n "$SAVED_MARKET" ]; then
-        printf 'SPOTIFY_MARKET="%s"\n' "$SAVED_MARKET" >> "$INSTALL_DIR/spotify_api.conf"
-    fi
-    chmod 600 "$INSTALL_DIR/spotify_api.conf"
-    echo "Конфигурация голосового поиска успешно сохранена в $INSTALL_DIR/spotify_api.conf"
+# Spotify Search API, LED, and Voice Mode Credentials
+if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
+   [ -n "${SAVED_MARKET:-}" ] || [ "${TUI_LED_VISUALIZER:-white}" != "white" ] || \
+   [ "${TUI_LED_ANIMATIONS:-on}" != "on" ] || [ "${TUI_VOICE_MODE:-spotify}" != "spotify" ]; then
+    (
+        umask 077
+        {
+            if [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; then
+                printf 'SPOTIFY_CLIENT_ID="%s"\n' "$CLIENT_ID"
+                printf 'SPOTIFY_CLIENT_SECRET="%s"\n' "$CLIENT_SECRET"
+            fi
+            if [ -n "${SAVED_MARKET:-}" ]; then
+                printf 'SPOTIFY_MARKET="%s"\n' "$SAVED_MARKET"
+            fi
+            [ "${TUI_LED_VISUALIZER:-white}" = "white" ] || printf 'LED_VISUALIZER="%s"\n' "$TUI_LED_VISUALIZER"
+            [ "${TUI_LED_ANIMATIONS:-on}" = "on" ] || printf 'LED_ANIMATIONS="%s"\n' "$TUI_LED_ANIMATIONS"
+            [ "${TUI_VOICE_MODE:-spotify}" = "spotify" ] || printf 'VOICE_MODE="%s"\n' "$TUI_VOICE_MODE"
+        } > "$INSTALL_DIR/spotify_api.conf"
+        chmod 600 "$INSTALL_DIR/spotify_api.conf"
+    )
+    echo "Конфигурация голосового поиска и параметров сохранена в $INSTALL_DIR/spotify_api.conf"
+elif [ "$USING_TUI" = 1 ]; then
+    rm -f "$INSTALL_DIR/spotify_api.conf"
 elif [ -f "$SCRIPT_DIR/spotify_api.conf" ] && [ ! -f "$INSTALL_DIR/spotify_api.conf" ]; then
     cp -f "$SCRIPT_DIR/spotify_api.conf" "$INSTALL_DIR/spotify_api.conf"
     chmod 600 "$INSTALL_DIR/spotify_api.conf"
 elif [ -f "$SCRIPT_DIR/spotify_api.conf.example" ] && [ ! -f "$INSTALL_DIR/spotify_api.conf" ]; then
     cp -f "$SCRIPT_DIR/spotify_api.conf.example" "$INSTALL_DIR/spotify_api.conf.example"
+fi
+
+if [ "$USING_TUI" = 1 ]; then
+    if [ "$TUI_OAUTH_ACTION" = "save" ]; then
+        (
+            umask 077
+            _tmp_oa="$INSTALL_DIR/data/spotify_oauth.conf.tmp.$$"
+            {
+                printf 'access_token=%s\n' "$TUI_OAUTH_ACCESS"
+                printf 'refresh_token=%s\n' "$TUI_OAUTH_REFRESH"
+                printf 'expires_at=%s\n' "${TUI_OAUTH_EXPIRES_AT:-0}"
+                printf 'authorized_at=%s\n' "${TUI_OAUTH_ISSUED_AT:-0}"
+                printf 'scope=%s\n' "$TUI_OAUTH_SCOPE"
+                case "${TUI_OAUTH_PROFILE_ID:-}" in
+                    ''|*[!A-Za-z0-9._-]*) ;;
+                    *) printf 'profile_id=%s\n' "$TUI_OAUTH_PROFILE_ID" ;;
+                esac
+            } > "$_tmp_oa"
+            chmod 600 "$_tmp_oa"
+            mv -f "$_tmp_oa" "$INSTALL_DIR/data/spotify_oauth.conf"
+        )
+    elif [ "$TUI_OAUTH_ACTION" = "clear" ]; then
+        rm -f "$INSTALL_DIR/data/spotify_oauth.conf"
+    fi
+
+    if [ -n "$TUI_FAVORITES_URI" ]; then
+        printf '%s\n' "$TUI_FAVORITES_URI" > "$INSTALL_DIR/data/favorites.uri"
+        chmod 600 "$INSTALL_DIR/data/favorites.uri"
+    elif [ "$TUI_FAVORITES_CHANGED" = 1 ]; then
+        rm -f "$INSTALL_DIR/data/favorites.uri"
+    fi
+
+    printf '%s\n' "$TUI_VOICE_MODE" > "$INSTALL_DIR/data/requests/mode_state"
+    if [ "$TUI_LED_VISUALIZER" != "white" ] || [ "$TUI_LED_ANIMATIONS" != "on" ] || \
+       [ -f "$INSTALL_DIR/data/requests/.led_v1312_default" ]; then
+        printf '1\n' > "$INSTALL_DIR/data/requests/.led_v1312_default"
+        if [ "$TUI_LED_VISUALIZER" = "off" ]; then
+            printf 'off\n' > "$INSTALL_DIR/data/requests/led_state"
+        else
+            printf 'on\n' > "$INSTALL_DIR/data/requests/led_state"
+        fi
+        printf '%s\n' "$TUI_LED_ANIMATIONS" > "$INSTALL_DIR/data/requests/led_fx_state"
+    fi
 fi
 
 chmod 755 "$INSTALL_DIR/bin/soloist" "$INSTALL_DIR/lib64/ld-linux-aarch64.so.1"
@@ -416,16 +525,12 @@ echo "=== Установка успешно завершена! ==="
 echo "Имя устройства в Spotify: $DEVICE_NAME"
 echo ""
 echo "Управление голосом:"
-echo "  • «Алиса, включи [название трека или исполнителя]»  -> Поиск и воспроизведение в Spotify"
-echo "  • «Алиса, поставь [песню / артиста]»                -> Поиск и воспроизведение в Spotify"
-echo "  • «Алиса, найди [песню / группу]»                  -> Поиск и воспроизведение в Spotify"
-echo "  • «Алиса, пауза» / «стоп» / «хватит»               -> Пауза"
-echo "  • «Алиса, дальше» / «следующий трек»              -> Следующий трек"
-echo "  • «Алиса, назад» / «предыдущий трек»              -> Предыдущий трек"
-echo "  • «Алиса, перемешай» / «в случайном порядке»       -> Режим случайного воспроизведения"
-echo "  • «Алиса, по порядку»                             -> Выключить перемешивание"
-echo "  • «Алиса, зацикли» / «повторяй»                    -> Повтор трека"
-echo "  • «Алиса, громче» / «тише»                         -> Громкость"
+echo "  • «Алиса, включи [трек / артиста / дэйлист]»       -> Поиск и запуск в Spotify"
+echo "  • «Алиса, включи любимые треки»                    -> Сохранённые треки"
+echo "  • «Алиса, поставь лайк» / «убери лайк»             -> Лайки (при подключённом OAuth)"
+echo "  • «Алиса, пауза» / «стоп» / «дальше» / «назад»     -> Управление воспроизведением"
+echo "  • «Алиса, перемешай» / «по порядку» / «повторяй»   -> Режимы воспроизведения"
+echo "  • «Алиса, режим Спотифай / Яндекса / пульта»       -> Переключение режима работы"
 echo ""
 echo "Сенсорная кнопка на колонке:"
 echo "  • Короткое касание центра: Play / Pause"
@@ -434,9 +539,12 @@ echo "Автозагрузка:"
 echo "  • Служба запускается автоматически при включении колонки через /etc/init.d/S99spotify-connect"
 echo ""
 echo "Управление службой через CLI:"
+echo "  soloist setup        - TUI-настройка ключей, OAuth, избранного, сети и LED"
+echo "  soloist auth         - подключение OAuth Spotify (status | off)"
 echo "  soloist status       - статус плеера, памяти, моста и трека"
+echo "  soloist mode         - режим управления (spotify | remote | yandex)"
+echo "  soloist led          - эквалайзер и анимации LED-кольца"
 echo "  soloist update       - обновление до последней версии с GitHub в 1 команду"
-echo "  soloist clean        - очистка временного мусора, кэша и старых логов"
 echo "  soloist restart      - перезапуск плеера и моста"
 echo "  soloist logs         - просмотр логов в реальном времени (soloist logs bridge)"
 echo "=========================================================="
