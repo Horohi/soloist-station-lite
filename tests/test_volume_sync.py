@@ -410,6 +410,28 @@ int main(void) {
     CHECK(pending_quasar_vol == 44 && spotify_device_is_active == 1,
           "Paused but active device still follows volume changes");
 
+    // 18. The reverse direction: a local change while another device owns the account
+    // must not be queued for Spotify. Alice waking (ducking, TTS, a smart-home command)
+    // moves this speaker's hardware volume the same way a button press does, and without
+    // the active-device test that value is pushed as set_volume into the account's
+    // session — the phone or laptop that is actually playing then moves by itself.
+    reset_vol_state();
+    mock_now = 48000;
+    on_quasar_volume_state(50, 0, mock_now);
+    current_soloist_vol = 50;
+    ws_initial_vol_synced = 1;
+    need_soloist_vol_sync = 0;
+    spotify_device_is_active = 0;
+    on_quasar_volume_state(65, 1 /* Button / Alice ducking */, 48000);
+    CHECK(need_soloist_vol_sync == 0,
+          "Local volume change while another device owns playback is not pushed to Spotify");
+
+    // 18b. The same change must still sync once this speaker is the active device.
+    spotify_device_is_active = 1;
+    on_quasar_volume_state(70, 1 /* Button */, 48100);
+    CHECK(need_soloist_vol_sync == 1 && quasar_vol == 70,
+          "The same local change syncs to Spotify while this speaker is the active device");
+
     return fails ? 1 : 0;
 }
 """
