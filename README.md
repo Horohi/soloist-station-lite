@@ -32,7 +32,7 @@
 | Станция 2 | `yandexmidi` |
 | Станция Миди | `cucumber` |
 
-Станция Макс (`yandexstation_2`) работает на Android и не поддерживается Linux-установщиком (`soloist update` отклоняет обновление).
+Станция Макс (`yandexstation_2`) работает на Android и не поддерживается Linux-установщиком (`install.sh` и `soloist update` отклоняют установку и обновление).
 
 ## Установка
 

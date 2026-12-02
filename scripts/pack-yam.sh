@@ -51,7 +51,8 @@ VERSION="$(awk -F: '/^version:[[:space:]]*/ { gsub(/^[[:space:]]+|[[:space:]]+$/
 
 # Ensure native cross-compiled components are up to date
 if [ ! -x "$REPO_DIR/bin/soloist-bridge" ] || [ ! -f "$REPO_DIR/lib64/libsoloist_duck.so" ] ||
-   ! make -C "$REPO_DIR" -q bin/soloist-bridge lib64/libsoloist_duck.so >/dev/null 2>&1; then
+   [ ! -f "$REPO_DIR/lib64/alsa-lib/libasound_module_pcm_audio_metrics.so" ] ||
+   ! make -C "$REPO_DIR" -q bin/soloist-bridge lib64/libsoloist_duck.so lib64/alsa-lib/libasound_module_pcm_audio_metrics.so >/dev/null 2>&1; then
     make -C "$REPO_DIR" all
 fi
 

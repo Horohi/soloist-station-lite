@@ -76,7 +76,7 @@ else
     DATA_ROOT="${SOLOIST_DATA_ROOT:-$BASE_DIR/data}"
 fi
 
-SOLOIST_VERSION="v1.6.0"
+SOLOIST_VERSION="v1.6.1"
 if [ -f "$BASE_DIR/version" ]; then
     _ver_line=$(head -n 1 "$BASE_DIR/version" 2>/dev/null || true)
     [ -z "$_ver_line" ] || SOLOIST_VERSION="$_ver_line"
