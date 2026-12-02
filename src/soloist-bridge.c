@@ -2385,7 +2385,15 @@ void _start(void) {
         }
         if (need_soloist_vol_sync && quasar_vol_known && soloist_ws_fd >= 0 && soloist_ws_handshake) {
             need_soloist_vol_sync = 0;
-            if (quasar_vol >= 0 && quasar_vol != current_soloist_vol) {
+            // Only the active Connect device may drive Spotify's volume — the same rule the
+            // inbound path applies. Without this test, waking Alice (ducking, TTS, a
+            // smart-home command) changes this speaker's hardware volume and that value is
+            // pushed as set_volume into the account's session, so the phone or laptop that
+            // actually owns playback has its volume moved by a speaker that is not playing.
+            // The echo defence above cannot catch it: it recognises our own writes, not
+            // whether this speaker is the active device. The test also runs here, not only
+            // where the flag is latched, because the device can change hands in between.
+            if (spotify_device_is_active && quasar_vol >= 0 && quasar_vol != current_soloist_vol) {
                 last_sent_to_soloist_vol = quasar_vol;
                 last_sent_to_soloist_ms = now_sync;
                 current_soloist_vol = quasar_vol;

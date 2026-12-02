@@ -263,7 +263,11 @@ static int on_quasar_volume_state(int qvol, uint64_t src, int64_t now) {
         if (pending_quasar_vol >= 0 && now >= pending_quasar_vol_due_ms - 60) {
             pending_quasar_vol = -1;
         }
-        if (qvol != current_soloist_vol) {
+        // Only the active Connect device may push this speaker's volume into Spotify.
+        // Alice waking (ducking, TTS, a smart-home command) changes the hardware volume
+        // too, and without this test that value becomes set_volume on the account's
+        // session — the phone or laptop that owns playback then moves by itself.
+        if (qvol != current_soloist_vol && spotify_device_is_active) {
             need_soloist_vol_sync = 1;
         }
     }
