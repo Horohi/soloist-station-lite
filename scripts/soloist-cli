@@ -424,8 +424,10 @@ cmd_doctor() {
     fi
     net_mode=$(read_network_mode)
     net_proxy=$(read_network_proxy)
+    web_proxy=$(read_api_proxy_setting)
     printf 'Spotify network mode: %s\n' "${net_mode:-default}"
     printf 'Spotify hosts proxy: %s\n' "${net_proxy:-none}"
+    printf 'Web API proxy: %s\n' "$(mask_proxy_url "$web_proxy")"
     if [ "${1:-}" = --offline ]; then
         printf 'Spotify API reachability: skipped\n'
     elif http=$("$CURL_BIN" -q --noproxy '*' -sS -o /dev/null --connect-timeout 2 --max-time 4 \
@@ -489,6 +491,38 @@ cmd_doctor() {
 
     events=$(doctor_events)
     printf 'Recent diagnostic events:\n%s\n' "${events:-none}"
+}
+
+mask_proxy_url() {
+    case "${1:-}" in
+        '') printf 'none' ;;
+        *://*:*@*|*://*@*) printf '%s://***@%s' "${1%%://*}" "${1#*@}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+read_api_proxy_setting() {
+    _api_f="$CONF_DIR/spotify_api.conf"
+    [ -f "$_api_f" ] || _api_f="$INSTALL_DIR/spotify_api.conf"
+    [ -r "$_api_f" ] || return 0
+    LC_ALL=C awk '
+        /^[ \t]*(export[ \t]+)?(SPOTIFY_API_PROXY|https_proxy|HTTPS_PROXY)=/ {
+            k = $0
+            sub(/^[ \t]*(export[ \t]+)?/, "", k)
+            sub(/=.*/, "", k)
+            v = substr($0, index($0, "=") + 1)
+            sub(/[ \t]*#.*$/, "", v)
+            gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+            if ((v ~ /^".*"$/ || v ~ /^\047.*\047$/) && length(v) >= 2)
+                v = substr(v, 2, length(v) - 2)
+            if (k == "SPOTIFY_API_PROXY") p = v
+            else if (ep == "") ep = v
+        }
+        END {
+            out = (p != "" ? p : ep)
+            if (out != "") print out
+        }
+    ' "$_api_f" 2>/dev/null || true
 }
 
 read_voice_mode_state() {
@@ -1082,6 +1116,7 @@ cmd_setup() {
     CURR_CID=""
     CURR_CSECRET=""
     CURR_MARKET=""
+    CURR_API_PROXY=""
     CURR_LED_VIS=""
     CURR_LED_ANIM=""
     CURR_VOICE_MODE=""
@@ -1090,6 +1125,7 @@ cmd_setup() {
         CURR_CID="${SPOTIFY_CLIENT_ID:-}"
         CURR_CSECRET="${SPOTIFY_CLIENT_SECRET:-}"
         case "${SPOTIFY_MARKET:-}" in [A-Za-z][A-Za-z]) CURR_MARKET=$SPOTIFY_MARKET ;; esac
+        case "${SPOTIFY_API_PROXY:-}" in ''|*[[:space:]\'\"\`\$\\\;\|\&\<\>]*) ;; *) CURR_API_PROXY=$SPOTIFY_API_PROXY ;; esac
         case "${LED_VISUALIZER:-}" in ''|*[!A-Za-z0-9_-]*) ;; *) CURR_LED_VIS=$LED_VISUALIZER ;; esac
         _raw_anim="${LED_ANIMATIONS:-${LED_FX:-}}"
         case "$_raw_anim" in ''|*[!A-Za-z0-9_-]*) ;; *) CURR_LED_ANIM=$_raw_anim ;; esac
@@ -1302,15 +1338,19 @@ EOF
         )
     fi
 
-    if [ -n "$NEW_CID" ] && [ -n "$NEW_CSECRET" ]; then
+    if { [ -n "$NEW_CID" ] && [ -n "$NEW_CSECRET" ]; } || [ -n "$CURR_API_PROXY" ]; then
         (
             umask 077
-            cat > "$CONF_DIR/spotify_api.conf" << EOF
-SPOTIFY_CLIENT_ID='$NEW_CID'
-SPOTIFY_CLIENT_SECRET='$NEW_CSECRET'
-EOF
+            : > "$CONF_DIR/spotify_api.conf"
+            if [ -n "$NEW_CID" ] && [ -n "$NEW_CSECRET" ]; then
+                printf "SPOTIFY_CLIENT_ID='%s'\n" "$NEW_CID" >> "$CONF_DIR/spotify_api.conf"
+                printf "SPOTIFY_CLIENT_SECRET='%s'\n" "$NEW_CSECRET" >> "$CONF_DIR/spotify_api.conf"
+            fi
             if [ -n "$CURR_MARKET" ]; then
                 printf "SPOTIFY_MARKET='%s'\n" "$CURR_MARKET" >> "$CONF_DIR/spotify_api.conf"
+            fi
+            if [ -n "$CURR_API_PROXY" ]; then
+                printf "SPOTIFY_API_PROXY='%s'\n" "$CURR_API_PROXY" >> "$CONF_DIR/spotify_api.conf"
             fi
             if [ -n "$CURR_LED_VIS" ]; then
                 printf "LED_VISUALIZER='%s'\n" "$CURR_LED_VIS" >> "$CONF_DIR/spotify_api.conf"
@@ -1352,8 +1392,10 @@ cmd_network() {
         status|st)
             _net_mode=$(read_network_mode)
             _net_proxy=$(read_network_proxy)
+            _web_proxy=$(read_api_proxy_setting)
             printf "Режим Spotify SNI: %s\n" "${_net_mode:-default}"
             printf "Прокси в hosts:    %s\n" "${_net_proxy:-none}"
+            [ -z "$_web_proxy" ] || printf "Прокси Web API:    %s\n" "$(mask_proxy_url "$_web_proxy")"
             ;;
         auto|on|1)
             update_hosts_sni 1

@@ -97,6 +97,27 @@ CARD_NAME=$(awk -F'[][]' '/\[/{gsub(/[[:space:]]/, "", $2); if ($2 != "") {print
 [ -n "$CARD_NAME" ] || CARD_NAME="default"
 case "$COMPAT" in
     *plum*)
+        if [ -z "${APULSE_PLAYBACK_DEVICE:-}" ] && [ -z "${ALSA_CONFIG_PATH:-}" ]; then
+            _plum_alsa="${SOLOIST_PLUM_ALSA_CONF:-$CACHE_DIR/alsa-plum.conf}"
+            mkdir -p "$(dirname "$_plum_alsa")" 2>/dev/null || true
+            if cat << PLUM_ALSA_EOF > "$_plum_alsa" 2>/dev/null
+</usr/share/alsa/alsa.conf>
+
+pcm.soloist48 {
+    type plug
+    slave {
+        pcm "sysdefault:CARD=$CARD_NAME"
+        rate 48000
+        format S16_LE
+        channels 2
+    }
+}
+PLUM_ALSA_EOF
+            then
+                APULSE_PLAYBACK_DEVICE="soloist48"
+                export ALSA_CONFIG_PATH="$_plum_alsa"
+            fi
+        fi
         : "${APULSE_PLAYBACK_DEVICE:=sysdefault:CARD=$CARD_NAME}"
         : "${APULSE_EXTERNAL_VOLUME:=0}"
         ;;
@@ -105,6 +126,7 @@ case "$COMPAT" in
         : "${APULSE_EXTERNAL_VOLUME:=1}"
         ;;
 esac
+[ -z "${ALSA_CONFIG_PATH:-}" ] || export ALSA_CONFIG_PATH
 export APULSE_PLAYBACK_DEVICE APULSE_EXTERNAL_VOLUME
 export APULSE_DIAG=0
 export APULSE_YIELD_PATH=/tmp/soloist.yield

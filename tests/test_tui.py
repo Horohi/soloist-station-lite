@@ -282,6 +282,21 @@ def test_install_export_and_cancel():
             p.read_until(r"spak_exp••••••", "exp_api_ok")
             p.clear(); p.send("q")
             p.read_until(r"8\.\s+Выход", "exp_main")
+            # Item 5: Configure SPOTIFY_API_PROXY (and reject invalid URL first)
+            p.clear(); p.send("5")
+            p.read_until(r"4\.\s+Назад в главное меню", "exp_net_menu")
+            p.clear(); p.send("2")
+            p.read_until(r"URL прокси", "exp_proxy_prompt")
+            p.clear(); p.send("badproxy\n")
+            err_net = p.read_until(r"4\.\s+Назад в главное меню", "exp_proxy_bad")
+            assert "Неверный URL прокси" in err_net, err_net
+            p.clear(); p.send("2")
+            p.read_until(r"URL прокси", "exp_proxy_prompt2")
+            p.clear(); p.send("socks5h://127.0.0.1:18081\n")
+            ok_net = p.read_until(r"4\.\s+Назад в главное меню", "exp_proxy_ok")
+            assert "socks5h://127.0.0.1:18081" in ok_net, ok_net
+            p.clear(); p.send("q")
+            p.read_until(r"8\.\s+Выход", "exp_main_after_net")
             p.clear(); p.send("7")
             p.read_until(r"\[Enter\] Установить и запустить", "exp_confirm")
             p.send("\r")
@@ -289,10 +304,10 @@ def test_install_export_and_cancel():
 
         assert (export_path.stat().st_mode & 0o777) == 0o600
         res = subprocess.run(
-            ["sh", "-c", f'. "{export_path}" && printf "%s:%s:%s:%s:%s" "$API_KEY" "$DEVICE_NAME" "$ENABLE_SNI_PROXY" "$TUI_VOICE_MODE" "$TUI_LED_VISUALIZER"'],
+            ["sh", "-c", f'. "{export_path}" && printf "%s:%s:%s:%s:%s:%s" "$API_KEY" "$DEVICE_NAME" "$ENABLE_SNI_PROXY" "$TUI_VOICE_MODE" "$TUI_LED_VISUALIZER" "$TUI_API_PROXY"'],
             capture_output=True, text=True, check=True,
         )
-        assert res.stdout == "spak_export_111:Yandex Station Lite 2:1:spotify:white", res.stdout
+        assert res.stdout == "spak_export_111:Yandex Station Lite 2:1:spotify:white:socks5h://127.0.0.1:18081", res.stdout
     print("PASS Standalone --install-export exit 10 cancel and 0600 shell export")
 
 

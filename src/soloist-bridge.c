@@ -1350,6 +1350,7 @@ static void check_tts_request(int quasar_fd) {
     int skip_cooldown = 0;
     if (str_equal(code, "cfg")) phrase = "Нет настроек Спотифай";
     else if (str_equal(code, "net")) phrase = "Нет связи со Спотифай";
+    else if (str_equal(code, "geo")) phrase = "Спотифай недоступен в этом регионе";
     else if (str_equal(code, "limit")) phrase = "Спотифай просит подождать";
     else if (str_equal(code, "auth")) phrase = "Нужно заново войти в Спотифай";
     else if (str_equal(code, "nodev")) phrase = "Нет активного устройства Спотифай";

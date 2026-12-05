@@ -222,6 +222,7 @@ fi
         assert candidates == expected and len(set(candidates)) == 30, candidates
 
         test_search_failover(tmp, fake_curl, legacy)
+        test_geo_block_and_web_api_proxy(tmp, legacy)
 
     print("PASS Spotify proxy selection preserves current, handles failures and protects custom hosts")
 
@@ -269,7 +270,7 @@ args = sys.argv[1:]
 mode = pathlib.Path(os.environ["TEST_SEARCH_MODE"]).read_text().strip()
 headers_path = pathlib.Path(args[args.index("-D") + 1])
 body_path = pathlib.Path(args[args.index("-o") + 1])
-url = args[-1]
+url = next((a for a in args if a.startswith("https://")), args[-1])
 if "api/token" in url:
     headers_path.write_text("HTTP/1.1 200\\r\\n")
     body_path.write_text('{"access_token":"fake-token","expires_in":3600}')
@@ -429,6 +430,134 @@ def test_search_failover(tmp, fake_probe_curl, legacy):
     assert wait_until(lambda: "37.221.93.141 api.spotify.com" in hosts.read_text(), timeout=5.0), hosts.read_text()
     assert wait_lock_free(yam_var / "spotify-network.lock")
     assert (yam_var / "spotify-network.lock").exists()
+
+
+def test_geo_block_and_web_api_proxy(tmp, legacy):
+    # 1. Geo-blocked direct /v1/search (HTTP 403 while /v1/me returns 401 and /api/token returns 200)
+    # must fail direct probe and select a working SNI proxy when keys exist in spotify_api.conf.
+    gapp = tmp / "geo-app"
+    (gapp / "scripts").mkdir(parents=True)
+    (gapp / "bin").mkdir()
+    (gapp / "data/requests").mkdir(parents=True)
+    for name in ("search_and_play.sh", "request_state.sh", "spotify-network.sh", "spotify-search.awk"):
+        shutil.copy2(ROOT / "scripts" / name, gapp / "scripts" / name)
+    search_script = gapp / "scripts/search_and_play.sh"
+    search_script.write_text(search_script.read_text().replace("/tmp/soloist-search.log", str(tmp / "geo-search.log")))
+    (gapp / "bin/soloist").write_text("#!/bin/sh\necho 'logged in: yes'\n")
+    (gapp / "bin/soloist").chmod(0o755)
+    (gapp / "spotify_api.conf").write_text("SPOTIFY_CLIENT_ID=cid\nSPOTIFY_CLIENT_SECRET=sec\n")
+    net_conf = gapp / "spotify-network.conf"
+    net_conf.write_text('SOLOIST_NETWORK_MODE="auto"\n')
+    hosts = tmp / "geo-hosts"
+    hosts.write_text("127.0.0.1 localhost\n")
+    curl_log = tmp / "geo-curl.log"
+
+    geo_curl = gapp / "bin/curl"
+    geo_curl.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+args = sys.argv[1:]
+ip = "direct"
+proxy = ""
+dst = None
+i = 0
+while i < len(args):
+    if args[i] == "--resolve" and i + 1 < len(args):
+        ip = args[i + 1].rsplit(":", 1)[-1]
+        i += 2
+        continue
+    if args[i] == "--proxy" and i + 1 < len(args):
+        proxy = args[i + 1]
+        i += 2
+        continue
+    if args[i] == "-o" and i + 1 < len(args):
+        dst = pathlib.Path(args[i + 1])
+        i += 2
+        continue
+    i += 1
+url = next((a for a in args if a.startswith("https://")), args[-1])
+with open(os.environ["GEO_CURL_LOG"], "a") as fh:
+    fh.write(f"{ip}|{proxy}|{url}\\n")
+
+def reply(code, body=""):
+    if dst is not None and str(dst) != "/dev/null":
+        dst.write_text(body)
+    print(code, end="")
+    sys.exit(0)
+
+if "/api/token" in url:
+    reply(200, '{"access_token":"tok123","expires_in":3600}')
+if "/v1/me" in url:
+    reply(401, '{"error":{"status":401}}')
+if "/v1/search" in url:
+    if proxy == "socks5h://user:secret@127.0.0.1:18081" or ip == "37.221.93.141":
+        reply(200, '{"tracks":{"items":[{"uri":"spotify:track:1111111111111111111111","name":"Test","explicit":false}]}}')
+    reply(403, '{"error":{"status":403,"message":"Spotify is unavailable in this country"}}')
+reply(404, "")
+''')
+    geo_curl.chmod(0o755)
+    geno = clean_yam_env({
+        "SOLOIST_HOSTS_FILE": str(hosts),
+        "SOLOIST_NET_BASE": str(gapp),
+        "SOLOIST_NET_STATE": str(gapp / "data"),
+        "SOLOIST_NET_CONF": str(net_conf),
+        "SOLOIST_NET_CURL": str(geo_curl),
+        "SOLOIST_NET_CANDIDATES": "5.175.161.40 37.221.93.141",
+        "SOLOIST_NET_LOG": str(tmp / "geo-net.log"),
+        "GEO_CURL_LOG": str(curl_log),
+    })
+    rec = subprocess.run(["sh", str(gapp / "scripts/spotify-network.sh"), "recommend"],
+                         env=geno, text=True, capture_output=True, check=True)
+    assert rec.stdout.strip() == "proxy", (rec.stdout, rec.stderr)
+    chk = subprocess.run(["sh", str(gapp / "scripts/spotify-network.sh"), "check"],
+                         env=geno, text=True, capture_output=True, check=True)
+    assert "37.221.93.141 api.spotify.com" in hosts.read_text(), chk.stdout + chk.stderr
+
+    # 2. Direct search HTTP 403 unavailable in country writes tts='geo' and triggers SNI failover cleanly
+    hosts.write_text("127.0.0.1 localhost\n")
+    (gapp / "data/requests/tts").unlink(missing_ok=True)
+    (gapp / "data/requests/net_check_at").unlink(missing_ok=True)
+    sr_geo = subprocess.run(["sh", str(gapp / "scripts/search_and_play.sh"), "включи песню Test"],
+                            env=geno, text=True, capture_output=True, timeout=5)
+    assert sr_geo.returncode != 0
+    assert (gapp / "data/requests/tts").read_text().strip() == "geo"
+    assert wait_until(lambda: "37.221.93.141 api.spotify.com" in hosts.read_text(), timeout=5.0), hosts.read_text()
+    assert wait_lock_free(gapp / "data/spotify-network.lock")
+
+    # 3. SPOTIFY_API_PROXY passes --proxy without --resolve, allows search to succeed, and masks credentials in status
+    hosts.write_text(legacy)
+    (gapp / "spotify_api.conf").write_text(
+        "SPOTIFY_CLIENT_ID=cid\nSPOTIFY_CLIENT_SECRET=sec\n"
+        "SPOTIFY_API_PROXY='socks5h://user:secret@127.0.0.1:18081'\n"
+    )
+    curl_log.write_text("")
+    sr_ok = subprocess.run(["sh", str(gapp / "scripts/search_and_play.sh"), "включи песню Test"],
+                           env=geno, text=True, capture_output=True, timeout=5)
+    assert sr_ok.returncode == 0, sr_ok.stdout + sr_ok.stderr
+    logged = curl_log.read_text().splitlines()
+    assert logged and all(line.startswith("direct|socks5h://user:secret@127.0.0.1:18081|") for line in logged), logged
+    # Failure under custom SPOTIFY_API_PROXY must not trigger SNI hosts rewrite
+    (gapp / "data/requests/net_check_at").unlink(missing_ok=True)
+    (gapp / "spotify_api.conf").write_text(
+        "SPOTIFY_CLIENT_ID=cid\nSPOTIFY_CLIENT_SECRET=sec\n"
+        "SPOTIFY_API_PROXY='socks5h://127.0.0.1:19999'\n"
+    )
+    curl_log.write_text("")
+    sr_badpx = subprocess.run(["sh", str(gapp / "scripts/search_and_play.sh"), "включи песню Test"],
+                              env=geno, text=True, capture_output=True, timeout=5)
+    assert sr_badpx.returncode != 0
+    time.sleep(0.25)
+    assert hosts.read_text() == legacy
+    st_px = subprocess.run(["sh", str(gapp / "scripts/spotify-network.sh"), "status"],
+                           env={**geno, "SOLOIST_NET_CONF": str(net_conf)}, text=True, capture_output=True, check=True)
+    # Restore credentialed proxy to verify masking in status output
+    (gapp / "spotify_api.conf").write_text(
+        "SPOTIFY_CLIENT_ID=cid\nSPOTIFY_CLIENT_SECRET=sec\n"
+        "SPOTIFY_API_PROXY='socks5h://user:secret@127.0.0.1:18081'\n"
+    )
+    st_px = subprocess.run(["sh", str(gapp / "scripts/spotify-network.sh"), "status"],
+                           env=geno, text=True, capture_output=True, check=True)
+    assert "api_proxy=socks5h://***@127.0.0.1:18081" in st_px.stdout and "secret" not in st_px.stdout, st_px.stdout
+    print("PASS geo-block 403 detection and SPOTIFY_API_PROXY routing")
 
 
 if __name__ == "__main__":

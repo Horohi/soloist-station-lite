@@ -45,23 +45,40 @@ HEAD_FILE="$DATA_ROOT/spotify-library-headers.$$"
 mkdir -p "$DATA_ROOT" || exit 1
 trap 'rm -f "$RESP_FILE" "$HEAD_FILE"' EXIT HUP INT TERM
 
+valid_api_proxy() {
+    case "${1:-}" in
+        ''|*[[:space:]\'\"\`\$\\\;\|\&\<\>]*) return 1 ;;
+        socks5h://*|socks5://*|socks4a://*|socks4://*|http://*|https://*)
+            _vp_rest=${1#*://}
+            [ -n "$_vp_rest" ] && [ "${_vp_rest#/}" = "$_vp_rest" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 if [ -f "$API_CONF" ]; then
     . "$API_CONF"
 fi
 
-if [ -f "$BASE_DIR/scripts/spotify-network.sh" ]; then
-    _proxy_ip=$(SOLOIST_NET_BASE="$BASE_DIR" SOLOIST_NET_STATE="$DATA_ROOT" \
-        sh "$BASE_DIR/scripts/spotify-network.sh" current 2>/dev/null || true)
-elif grep -q '5.175.161.40' /etc/hosts 2>/dev/null; then
-    _proxy_ip=5.175.161.40
-else
-    _proxy_ip=
-fi
 CURL_OPTS='-sS --connect-timeout 5 --max-time 20'
-case "$_proxy_ip" in
-    ''|*[!0-9.]*) ;;
-    *) CURL_OPTS="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip $CURL_OPTS" ;;
-esac
+if [ -n "${SPOTIFY_API_PROXY:-}" ] && valid_api_proxy "$SPOTIFY_API_PROXY"; then
+    CURL_OPTS="--proxy $SPOTIFY_API_PROXY $CURL_OPTS"
+elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then
+    :
+else
+    if [ -f "$BASE_DIR/scripts/spotify-network.sh" ]; then
+        _proxy_ip=$(SOLOIST_NET_BASE="$BASE_DIR" SOLOIST_NET_STATE="$DATA_ROOT" \
+            sh "$BASE_DIR/scripts/spotify-network.sh" current 2>/dev/null || true)
+    elif grep -q '5.175.161.40' /etc/hosts 2>/dev/null; then
+        _proxy_ip=5.175.161.40
+    else
+        _proxy_ip=
+    fi
+    case "$_proxy_ip" in
+        ''|*[!0-9.]*) ;;
+        *) CURL_OPTS="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip $CURL_OPTS" ;;
+    esac
+fi
 
 json_string() {
     case "$1" in
@@ -113,7 +130,14 @@ check_credentials() {
 api_error_tts_code() {
     _code=$1 _default=${2:-net}
     case "$_code" in
-        401|403) printf 'oauth\n' ;;
+        403)
+            if [ -f "$RESP_FILE" ] && grep -qi 'unavailable in this country' "$RESP_FILE" 2>/dev/null; then
+                printf 'geo\n'
+            else
+                printf 'oauth\n'
+            fi
+            ;;
+        401) printf 'oauth\n' ;;
         429) printf 'limit\n' ;;
         000|5??) printf 'net\n' ;;
         *) printf '%s\n' "$_default" ;;

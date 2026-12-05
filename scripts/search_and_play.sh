@@ -321,6 +321,26 @@ if [ -z "$SPOTIFY_CLIENT_ID" ] || [ -z "$SPOTIFY_CLIENT_SECRET" ]; then
     exit 1
 fi
 
+valid_api_proxy() {
+    case "${1:-}" in
+        ''|*[[:space:]\'\"\`\$\\\;\|\&\<\>]*) return 1 ;;
+        socks5h://*|socks5://*|socks4a://*|socks4://*|http://*|https://*)
+            _vp_rest=${1#*://}
+            [ -n "$_vp_rest" ] && [ "${_vp_rest#/}" = "$_vp_rest" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+API_PROXY=""
+if [ -n "${SPOTIFY_API_PROXY:-}" ]; then
+    if valid_api_proxy "$SPOTIFY_API_PROXY"; then
+        API_PROXY="$SPOTIFY_API_PROXY"
+    else
+        echo "[search] Ignoring invalid SPOTIFY_API_PROXY value" >> "$LOG"
+    fi
+fi
+
 CURL_OPTS="-sS --connect-timeout 5 --max-time 15"
 _network_helper="$BASE_DIR/scripts/spotify-network.sh"
 if [ -n "${SOLOIST_NET_CONF:-}" ]; then
@@ -332,18 +352,25 @@ else
 fi
 NET_STATE="${SOLOIST_NET_STATE:-$YAM_DATA_ROOT}"
 NET_LOG="${SOLOIST_NET_LOG:-/tmp/soloist-network.log}"
-_proxy_ip=""
-if [ -f "$_network_helper" ]; then
-    _proxy_ip=$(SOLOIST_NET_BASE="$BASE_DIR" sh "$_network_helper" current 2>/dev/null || true)
-elif grep -q "5.175.161.40" /etc/hosts 2>/dev/null; then
-    _proxy_ip=5.175.161.40
+if [ -n "$API_PROXY" ]; then
+    CURL_OPTS="--proxy $API_PROXY $CURL_OPTS"
+elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then
+    :
+else
+    _proxy_ip=""
+    if [ -f "$_network_helper" ]; then
+        _proxy_ip=$(SOLOIST_NET_BASE="$BASE_DIR" sh "$_network_helper" current 2>/dev/null || true)
+    elif grep -q "5.175.161.40" /etc/hosts 2>/dev/null; then
+        _proxy_ip=5.175.161.40
+    fi
+    case "$_proxy_ip" in
+        ''|*[!0-9.]*) ;;
+        *) CURL_OPTS="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip $CURL_OPTS" ;;
+    esac
 fi
-case "$_proxy_ip" in
-    ''|*[!0-9.]*) ;;
-    *) CURL_OPTS="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip $CURL_OPTS" ;;
-esac
 
 trigger_network_check() {
+    [ -z "$API_PROXY" ] && [ -z "${https_proxy:-}${HTTPS_PROXY:-}" ] || return 0
     [ -f "$_network_helper" ] || return 0
     [ -f "$NET_CONF" ] || return 0
     grep -qE '^SOLOIST_NETWORK_MODE="?auto"?$' "$NET_CONF" 2>/dev/null || return 0
@@ -408,8 +435,13 @@ api_request() {
             echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"
             return 2;;
         403|5??)
-            echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"
-            signal_error_tts net
+            if [ "$HTTP_STATUS" = 403 ] && grep -qi 'unavailable in this country' "$STATE_DIR/body.$$" 2>/dev/null; then
+                echo "[search] HTTP 403 (Spotify is unavailable in this country); playback unchanged" >> "$LOG"
+                signal_error_tts geo
+            else
+                echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"
+                signal_error_tts net
+            fi
             trigger_network_check
             return 1;;
         *)

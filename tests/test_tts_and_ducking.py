@@ -266,9 +266,10 @@ int main(void) {{
     CHECK(written_len == 0 && access(g_mock_tts_path, F_OK) != 0,
           "unknown tts error code is unlinked without speaking");
 
-    const char *codes[] = {{"cfg", "limit", "auth", "nodev", "playerr", "noplaylist", "oauth"}};
+    const char *codes[] = {{"cfg", "geo", "limit", "auth", "nodev", "playerr", "noplaylist", "oauth"}};
     const char *phrases[] = {{
         "Нет настроек Спотифай",
+        "Спотифай недоступен в этом регионе",
         "Спотифай просит подождать",
         "Нужно заново войти в Спотифай",
         "Нет активного устройства Спотифай",
@@ -276,7 +277,7 @@ int main(void) {{
         "Сейчас не играет плейлист",
         "Подключите доступ к библиотеке Спотифай"
     }};
-    for (int ci = 0; ci < 7; ci++) {{
+    for (int ci = 0; ci < 8; ci++) {{
         mock_now += 20000;
         tf = fopen(g_mock_tts_path, "w"); CHECK(tf != NULL, "create tts req code");
         fprintf(tf, "%s\\n", codes[ci]); fclose(tf);

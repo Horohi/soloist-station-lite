@@ -20,6 +20,10 @@ SPOTIFY_CLIENT_SECRET=""
 # Пустое значение сохраняет поиск без явного рынка.
 # SPOTIFY_MARKET="DE"
 
+# Прокси только для Web API (голосовой поиск и OAuth: socks5h://, socks5://, http://, https://).
+# Например, локальный Sing-box или Xray на колонке: socks5h://127.0.0.1:18081
+# SPOTIFY_API_PROXY=""
+
 # LED-эквалайзер (по умолчанию включён: white — белый)
 # Доступные значения: white | rainbow | cyan | green | off
 # LED_VISUALIZER="white"

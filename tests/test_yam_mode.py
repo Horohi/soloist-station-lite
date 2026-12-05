@@ -654,6 +654,8 @@ def test_plum_external_volume():
         tmp = pathlib.Path(d)
         cards = tmp / "cards"
         cards.write_text(" 0 [AMLAUGESOUND   ]: AML-AUGESOUND\n")
+        blocker = tmp / "blocker"
+        blocker.write_text("x")
         sources = ((ROOT / "scripts/soloist-service.sh").read_text(),
                    (ROOT / "install.sh").read_text())
         for idx, source in enumerate(sources):
@@ -661,8 +663,9 @@ def test_plum_external_volume():
             start = next(i for i, line in enumerate(lines) if line.startswith("CARD_NAME="))
             end = next(i for i, line in enumerate(lines[start:], start) if line.startswith("export APULSE_DIAG=")) + 1
             raw_fragment = "\n".join(lines[start:end])
-            for compat_val, expected in (("yandex,plum", "sysdefault:CARD=AMLAUGESOUND:0"),
-                                         ("yandex,micro", "plug:default:1")):
+            plum_conf = tmp / f"alsa-plum-{idx}.conf"
+            for compat_val, expected in (("yandex,plum", f"soloist48:0:{plum_conf}"),
+                                         ("yandex,micro", "plug:default:1:")):
                 if idx == 1:
                     fragment = subprocess.run(
                         ["sh", "-c", f'DT_COMPAT="{compat_val}"\ncat <<GENERATED\n' + raw_fragment + "\nGENERATED\n"],
@@ -672,21 +675,41 @@ def test_plum_external_volume():
                     fragment = f'COMPAT="{compat_val}"\n' + raw_fragment
                 fragment = fragment.replace("/proc/asound/cards", str(cards))
                 res = subprocess.run(
-                    ["sh", "-c", fragment + '\nprintf "%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_EXTERNAL_VOLUME"'],
+                    ["sh", "-c", fragment + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_EXTERNAL_VOLUME" "${ALSA_CONFIG_PATH:-}"'],
+                    env={**os.environ, "SOLOIST_PLUM_ALSA_CONF": str(plum_conf)},
                     capture_output=True, text=True, check=True,
                 )
                 assert res.stdout == expected, (idx, compat_val, res.stdout, res.stderr)
+            alsa_text = plum_conf.read_text()
+            assert 'pcm "sysdefault:CARD=AMLAUGESOUND"' in alsa_text
+            assert "rate 48000" in alsa_text and "format S16_LE" in alsa_text and "channels 2" in alsa_text
+            fb_fragment = (f'DT_COMPAT="yandex,plum"\ncat <<GENERATED\n{raw_fragment}\nGENERATED\n' if idx == 1 else f'COMPAT="yandex,plum"\n{raw_fragment}')
+            if idx == 1:
+                fb_fragment = subprocess.run(["sh", "-c", fb_fragment], capture_output=True, text=True, check=True).stdout
+            fb_fragment = fb_fragment.replace("/proc/asound/cards", str(cards))
+            fb_res = subprocess.run(
+                ["sh", "-c", fb_fragment + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_EXTERNAL_VOLUME" "${ALSA_CONFIG_PATH:-}"'],
+                env={**os.environ, "SOLOIST_PLUM_ALSA_CONF": str(blocker / "sub/alsa-plum.conf")},
+                capture_output=True, text=True, check=True,
+            )
+            assert fb_res.stdout == "sysdefault:CARD=AMLAUGESOUND:0:", fb_res.stdout
         service_lines = (ROOT / "scripts/soloist-service.sh").read_text().splitlines()
         s_start = next(i for i, line in enumerate(service_lines) if line.startswith("CARD_NAME="))
         s_end = next(i for i, line in enumerate(service_lines[s_start:], s_start) if line.startswith("export APULSE_DIAG=")) + 1
-        service_frag = ('COMPAT="yandex,micro"\nAPULSE_EXTERNAL_VOLUME=0\n' +
-                        "\n".join(service_lines[s_start:s_end]).replace("/proc/asound/cards", str(cards)))
+        service_body = "\n".join(service_lines[s_start:s_end]).replace("/proc/asound/cards", str(cards))
+        service_frag = 'COMPAT="yandex,micro"\nAPULSE_EXTERNAL_VOLUME=0\n' + service_body
         override_res = subprocess.run(
             ["sh", "-c", service_frag + '\nprintf "%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_EXTERNAL_VOLUME"'],
             capture_output=True, text=True, check=True,
         )
         assert override_res.stdout == "plug:default:0", (override_res.stdout, override_res.stderr)
-        print("PASS plum uses sysdefault with APULSE_EXTERNAL_VOLUME=0 and non-plum keeps external volume")
+        plum_custom_frag = 'COMPAT="yandex,plum"\nAPULSE_PLAYBACK_DEVICE="custom48"\nALSA_CONFIG_PATH="/etc/custom48.conf"\n' + service_body
+        plum_override_res = subprocess.run(
+            ["sh", "-c", plum_custom_frag + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_EXTERNAL_VOLUME" "${ALSA_CONFIG_PATH:-}"'],
+            capture_output=True, text=True, check=True,
+        )
+        assert plum_override_res.stdout == "custom48:0:/etc/custom48.conf", plum_override_res.stdout
+        print("PASS plum configures 48kHz S16_LE PCM with APULSE_EXTERNAL_VOLUME=0 and honors overrides")
 
 
 def test_standalone_start_migration():
@@ -769,9 +792,16 @@ nohup /data/opt/soloist/bin/soloist \\
         subprocess.run(["sh", "-n", str(start)], check=True)
         mplum = start.read_text()
         assert "export APULSE_EXTERNAL_VOLUME=0" in mplum and "export APULSE_EXTERNAL_VOLUME=1" not in mplum, mplum
+        assert 'export APULSE_PLAYBACK_DEVICE="soloist48"' in mplum and "ALSA_CONFIG_PATH=" in mplum, mplum
         assert mplum.count("LD_PRELOAD=") == 1 and "awk -F'[][]'" in mplum, mplum
         subprocess.run(["sh", str(helper), str(app)], env=env_plum, check=True)
         assert start.read_text() == mplum
+
+        # 4. User custom ALSA_CONFIG_PATH on plum must stay untouched
+        custom_plum = mplum.replace('export ALSA_CONFIG_PATH="$_plum_alsa"', 'export ALSA_CONFIG_PATH="/data/opt/soloist/alsa48.conf"')
+        start.write_text(custom_plum)
+        subprocess.run(["sh", str(helper), str(app)], env=env_plum, check=True)
+        assert start.read_text() == custom_plum
 
         # 4. Unrecognized custom start.sh is left untouched
         custom = '#!/bin/sh\necho custom runner\n'
@@ -1033,6 +1063,130 @@ def test_max_refusal_yam_watchdog_and_health():
     print("PASS Max refusal, YAM key/watchdog exit codes, and CLI restart health checks")
 
 
+def test_yam_clock_sync_and_boot_login_recovery():
+    with tempfile.TemporaryDirectory(prefix="soloist-yam-clk-") as d:
+        tmp = pathlib.Path(d)
+        yam_root = tmp / "yam"
+        pkg_dir = yam_root / "pkgs/horohi/soloist/1.6.2"
+        pkg_share = pkg_dir / "share/horohi.soloist"
+        (pkg_dir / "bin").mkdir(parents=True)
+        (pkg_share / "bin").mkdir(parents=True)
+        (pkg_share / "scripts").mkdir(parents=True)
+        (pkg_share / "lib64").mkdir(parents=True)
+        (yam_root / "etc/horohi.soloist").mkdir(parents=True)
+        (yam_root / "var/horohi.soloist/requests").mkdir(parents=True)
+        for name in ("soloist-service.sh", "yam-init.sh", "stop.sh"):
+            dst = pkg_share / "scripts" / name
+            dst.write_text((ROOT / "scripts" / name).read_text())
+            dst.chmod(0o755)
+        (pkg_dir / "bin/soloist-service").write_text((ROOT / "scripts/yam-init.sh").read_text())
+        (pkg_dir / "bin/soloist-service").chmod(0o755)
+        (yam_root / "etc/horohi.soloist/config.env").write_text('API_KEY="spak_real_key"\nDEVICE_NAME="Test"\n')
+
+        year_state = tmp / "year_count"
+        year_state.write_text("0\n")
+        year_script = tmp / "year.sh"
+        year_script.write_text(
+            f'#!/bin/sh\nn=$(cat "{year_state}"); n=$((n + 1)); echo "$n" > "{year_state}"; '
+            'if [ "$n" -le 2 ]; then echo 1970; else echo 2026; fi\n'
+        )
+        year_script.chmod(0o755)
+
+        starts_file = tmp / "starts"
+        starts_file.write_text("0\n")
+        log_file = tmp / "soloist.log"
+        # Fake C daemon for soloist & soloist-bridge so /proc/<pid>/comm matches cleanly
+        daemon_c = tmp / "daemon.c"
+        daemon_c.write_text(
+            '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n'
+            'int main(int argc, char **argv) {\n'
+            '    const char *sf = getenv("TEST_STARTS_FILE");\n'
+            '    const char *lf = getenv("SOLOIST_LOG_FILE");\n'
+            '    int s = 0;\n'
+            '    if (sf) { FILE *f = fopen(sf, "r"); if (f) { fscanf(f, "%d", &s); fclose(f); } }\n'
+            '    if (argc > 1 && strcmp(argv[1], "ctl") == 0) {\n'
+            '        if (argc > 4 && strcmp(argv[4], "status") == 0) {\n'
+            '            printf("logged in: %s\\n", s >= 2 ? "yes" : "no");\n'
+            '        }\n'
+            '        return 0;\n'
+            '    }\n'
+            '    if (argc > 1 && strcmp(argv[1], "--help") == 0) return 0;\n'
+            '    if (sf && strstr(argv[0], "soloist-bridge") == NULL) {\n'
+            '        s++; FILE *f = fopen(sf, "w"); if (f) { fprintf(f, "%d\\n", s); fclose(f); }\n'
+            '        if (lf && s == 1) { FILE *l = fopen(lf, "w"); if (l) { fputs("1970-01-01 00:00:18.850: login failed: make sure --api-key is valid\\n", l); fclose(l); } }\n'
+            '        else if (lf) { FILE *l = fopen(lf, "w"); if (l) { fputs("2026-12-04 14:27:07.628: logged in\\n", l); fclose(l); } }\n'
+            '    }\n'
+            '    for (;;) sleep(30);\n'
+            '}\n'
+        )
+        for bname in ("soloist", "soloist-bridge"):
+            subprocess.run(["cc", str(daemon_c), "-o", str(pkg_share / "bin" / bname)], check=True)
+        # Replace soloist-service.sh so test daemon receives argv directly while logging to SOLOIST_LOG_FILE
+        (pkg_share / "scripts/soloist-service.sh").write_text(
+            '#!/bin/sh\nexec "' + str(pkg_share / "bin/soloist") + '" -n Test -k spak_real_key\n'
+        )
+        (pkg_share / "scripts/soloist-service.sh").chmod(0o755)
+
+        env = {
+            "PATH": "/bin:/usr/bin",
+            "YAM_ROOT": str(yam_root), "YAM_PKG": str(pkg_dir),
+            "YAM_ETC": str(yam_root / "etc"), "YAM_VAR": str(yam_root / "var"), "YAM_RUN": str(tmp / "run"),
+            "TEST_STARTS_FILE": str(starts_file),
+            "SOLOIST_LOG_FILE": str(log_file),
+            "SOLOIST_CLOCK_YEAR_CMD": str(year_script),
+            "SOLOIST_CLOCK_MIN_YEAR": "2025",
+            "SOLOIST_CLOCK_WAIT_MAX": "5",
+            "SOLOIST_CLOCK_POLL": "0.05",
+            "SOLOIST_CLOCK_SETTLE": "0",
+            "SOLOIST_START_SETTLE": "0.05",
+            "SOLOIST_BRIDGE_SETTLE": "0.05",
+            "SOLOIST_WATCHDOG_SLEEP": "0.05",
+            "SOLOIST_LOGIN_CHECK_AFTER": "0.1",
+            "SOLOIST_LOGIN_BACKOFF": "0.1",
+            "SOLOIST_LOGIN_RETRIES": "2",
+            "SOLOIST_LOGIN_WINDOW": "2",
+            "SOLOIST_RESTART_DELAY": "0",
+        }
+        wd = subprocess.Popen(["sh", str(pkg_dir / "bin/soloist-service"), "run"],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if int(starts_file.read_text().strip()) >= 2:
+                    break
+                time.sleep(0.05)
+            assert int(starts_file.read_text().strip()) == 2, f"Expected boot retry restart; starts={starts_file.read_text()}"
+            # Stable once logged in (must not keep restarting beyond start #2)
+            time.sleep(0.4)
+            assert int(starts_file.read_text().strip()) == 2, f"Unexpected extra restart; starts={starts_file.read_text()}"
+            wd.terminate()
+            _, err_wd = wd.communicate(timeout=5)
+            assert wd.returncode == 0, (wd.returncode, err_wd)
+            assert "Ожидание синхронизации системного времени" in err_wd, err_wd
+            assert "Системное время синхронизировано" in err_wd, err_wd
+            assert "Ошибка входа при старте" in err_wd, err_wd
+        finally:
+            if wd.poll() is None:
+                wd.kill()
+                wd.wait()
+
+        # SIGTERM while waiting for clock sync exits 0 promptly
+        term_env = {**env, "SOLOIST_CLOCK_YEAR_CMD": "echo 1970", "SOLOIST_CLOCK_WAIT_MAX": "30", "SOLOIST_CLOCK_POLL": "2"}
+        wd_clk = subprocess.Popen(["sh", str(pkg_dir / "bin/soloist-service"), "run"],
+                                  env=term_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(0.25)
+            wd_clk.terminate()
+            _, err_clk = wd_clk.communicate(timeout=2)
+            assert wd_clk.returncode == 0, (wd_clk.returncode, err_clk)
+        finally:
+            if wd_clk.poll() is None:
+                wd_clk.kill()
+                wd_clk.wait()
+
+    print("PASS YAM clock-sync wait and boot login recovery")
+
+
 if __name__ == "__main__":
     test_c_yam_paths()
     test_shell_yam_layout()
@@ -1047,4 +1201,5 @@ if __name__ == "__main__":
     test_doctor_report()
     test_cli_voice_mode()
     test_max_refusal_yam_watchdog_and_health()
+    test_yam_clock_sync_and_boot_login_recovery()
     print("ALL YAM V2 MODE TESTS PASSED!")

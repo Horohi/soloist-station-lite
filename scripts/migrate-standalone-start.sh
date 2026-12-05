@@ -20,17 +20,23 @@ esac
 NEED_YIELD=0
 NEED_EXTVOL=0
 FIX_PLUM_EXTVOL=0
+FIX_PLUM_PCM=0
 NEED_DUCK=0
 NEED_ALSA_PLUGINS=0
 FIX_CARD_NAME=0
 
 LEGACY_CARD='CARD_NAME=$(cat /proc/asound/cards 2>/dev/null | awk '\''/\[/{print $2; exit}'\'' || echo "default")'
+LEGACY_PLUM_PCM='export APULSE_PLAYBACK_DEVICE="sysdefault:CARD=$CARD_NAME"'
 
 grep -q 'APULSE_YIELD_PATH=' "$START" 2>/dev/null || NEED_YIELD=1
 if ! grep -q 'APULSE_EXTERNAL_VOLUME=' "$START" 2>/dev/null; then
     NEED_EXTVOL=1
 elif [ "$IS_PLUM" = 1 ] && grep -Fxq 'export APULSE_EXTERNAL_VOLUME=1' "$START" 2>/dev/null; then
     FIX_PLUM_EXTVOL=1
+fi
+if [ "$IS_PLUM" = 1 ] && grep -Fxq "$LEGACY_PLUM_PCM" "$START" 2>/dev/null &&
+   ! grep -q 'ALSA_CONFIG_PATH=' "$START" 2>/dev/null; then
+    FIX_PLUM_PCM=1
 fi
 grep -q 'libsoloist_duck\.so' "$START" 2>/dev/null || NEED_DUCK=1
 grep -q 'ALSA_PLUGIN_DIR=' "$START" 2>/dev/null || NEED_ALSA_PLUGINS=1
@@ -51,7 +57,8 @@ if [ "$HAS_NOHUP" != 1 ]; then
 fi
 
 if [ "$NEED_YIELD" = 0 ] && [ "$NEED_EXTVOL" = 0 ] && [ "$FIX_PLUM_EXTVOL" = 0 ] &&
-   [ "$NEED_DUCK" = 0 ] && [ "$NEED_ALSA_PLUGINS" = 0 ] && [ "$FIX_CARD_NAME" = 0 ]; then
+   [ "$FIX_PLUM_PCM" = 0 ] && [ "$NEED_DUCK" = 0 ] && [ "$NEED_ALSA_PLUGINS" = 0 ] &&
+   [ "$FIX_CARD_NAME" = 0 ]; then
     exit 0
 fi
 
@@ -61,11 +68,13 @@ trap 'rm -f "$TMP_START"' EXIT
 
 SOLOIST_INSTALL_DIR="$INSTALL_DIR" \
 SOLOIST_LEGACY_CARD="$LEGACY_CARD" \
+SOLOIST_LEGACY_PLUM_PCM="$LEGACY_PLUM_PCM" \
 awk \
     -v need_yield="$NEED_YIELD" \
     -v need_extvol="$NEED_EXTVOL" \
     -v target_extvol="$TARGET_EXTVOL" \
     -v fix_plum_extvol="$FIX_PLUM_EXTVOL" \
+    -v fix_plum_pcm="$FIX_PLUM_PCM" \
     -v need_duck="$NEED_DUCK" \
     -v need_alsa_plugins="$NEED_ALSA_PLUGINS" \
     -v fix_card="$FIX_CARD_NAME" '
@@ -75,6 +84,7 @@ awk \
 END {
     dir = ENVIRON["SOLOIST_INSTALL_DIR"]
     legacy_card = ENVIRON["SOLOIST_LEGACY_CARD"]
+    legacy_plum_pcm = ENVIRON["SOLOIST_LEGACY_PLUM_PCM"]
 
     nohup_i = 0
     for (i = 1; i <= NR; i++) {
@@ -109,6 +119,30 @@ END {
         }
         if (fix_plum_extvol && lines[i] == "export APULSE_EXTERNAL_VOLUME=1") {
             print "export APULSE_EXTERNAL_VOLUME=0"
+            continue
+        }
+        if (fix_plum_pcm && lines[i] == legacy_plum_pcm) {
+            print "_plum_alsa=\"${SOLOIST_PLUM_ALSA_CONF:-/tmp/soloist_cache/alsa-plum.conf}\""
+            print "mkdir -p \"$(dirname \"$_plum_alsa\")\" 2>/dev/null || true"
+            print "if cat << PLUM_ALSA_EOF > \"$_plum_alsa\" 2>/dev/null"
+            print "</usr/share/alsa/alsa.conf>"
+            print ""
+            print "pcm.soloist48 {"
+            print "    type plug"
+            print "    slave {"
+            print "        pcm \"sysdefault:CARD=$CARD_NAME\""
+            print "        rate 48000"
+            print "        format S16_LE"
+            print "        channels 2"
+            print "    }"
+            print "}"
+            print "PLUM_ALSA_EOF"
+            print "then"
+            print "    export APULSE_PLAYBACK_DEVICE=\"soloist48\""
+            print "    export ALSA_CONFIG_PATH=\"$_plum_alsa\""
+            print "else"
+            print "    export APULSE_PLAYBACK_DEVICE=\"sysdefault:CARD=$CARD_NAME\""
+            print "fi"
             continue
         }
         print lines[i]

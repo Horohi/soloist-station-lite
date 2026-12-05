@@ -14,6 +14,73 @@ BEGIN='# BEGIN SOLOIST SPOTIFY PROXY'
 END='# END SOLOIST SPOTIFY PROXY'
 CANDIDATES="${SOLOIST_NET_CANDIDATES:-5.175.161.40 107.175.76.134 192.255.159.240 192.255.159.241 192.3.233.253 193.233.112.67 193.233.112.88 5.175.161.3 37.221.93.141 37.221.93.128 45.13.237.213 31.25.239.132 143.20.64.192 193.233.112.68 159.194.200.33 37.230.192.51 217.144.190.216 109.120.187.249 179.236.130.10 179.236.130.11 91.218.247.249 164.5.224.81 179.254.166.171 143.20.64.55 31.58.216.201 91.108.243.78 178.18.158.197 153.80.200.170 45.15.184.29 31.31.207.68}"
 
+API_CONF="${SOLOIST_NET_API_CONF:-}"
+if [ -z "$API_CONF" ]; then
+    _conf_dir=$(dirname "$CONF_FILE" 2>/dev/null || true)
+    if [ -n "$_conf_dir" ] && [ -f "$_conf_dir/spotify_api.conf" ]; then
+        API_CONF="$_conf_dir/spotify_api.conf"
+    elif [ -f "$BASE_DIR/spotify_api.conf" ]; then
+        API_CONF="$BASE_DIR/spotify_api.conf"
+    else
+        case "$BASE_DIR" in
+            */pkgs/horohi/soloist/*/share/horohi.soloist)
+                _yr="${BASE_DIR%/pkgs/horohi/soloist/*/share/horohi.soloist}"
+                [ -f "${YAM_ETC:-$_yr/etc}/horohi.soloist/spotify_api.conf" ] &&
+                    API_CONF="${YAM_ETC:-$_yr/etc}/horohi.soloist/spotify_api.conf"
+                ;;
+            */share/horohi.soloist)
+                _yr="${BASE_DIR%/share/horohi.soloist}"
+                [ -f "${YAM_ETC:-$_yr/etc}/horohi.soloist/spotify_api.conf" ] &&
+                    API_CONF="${YAM_ETC:-$_yr/etc}/horohi.soloist/spotify_api.conf"
+                ;;
+        esac
+    fi
+fi
+
+read_api_conf_kv() {
+    [ -r "$API_CONF" ] || return 0
+    LC_ALL=C awk -v key="$1" '
+        $0 ~ "^[ \t]*(export[ \t]+)?" key "=" {
+            v = substr($0, index($0, "=") + 1)
+            sub(/[ \t]*#.*$/, "", v)
+            gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+            if ((v ~ /^".*"$/ || v ~ /^\047.*\047$/) && length(v) >= 2)
+                v = substr(v, 2, length(v) - 2)
+            val = v
+        }
+        END { if (val != "") print val }
+    ' "$API_CONF" 2>/dev/null || true
+}
+
+valid_api_proxy() {
+    case "${1:-}" in
+        ''|*[[:space:]\'\"\`\$\\\;\|\&\<\>]*) return 1 ;;
+        socks5h://*|socks5://*|socks4a://*|socks4://*|http://*|https://*)
+            _vp_rest=${1#*://}
+            [ -n "$_vp_rest" ] && [ "${_vp_rest#/}" = "$_vp_rest" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+mask_proxy_url() {
+    case "${1:-}" in
+        *://*:*@*|*://*@*) printf '%s://***@%s' "${1%%://*}" "${1#*@}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+API_CLIENT_ID=$(read_api_conf_kv SPOTIFY_CLIENT_ID)
+API_CLIENT_SECRET=$(read_api_conf_kv SPOTIFY_CLIENT_SECRET)
+API_PROXY=$(read_api_conf_kv SPOTIFY_API_PROXY)
+valid_api_proxy "$API_PROXY" || API_PROXY=""
+if [ -z "$API_PROXY" ]; then
+    _env_proxy=$(read_api_conf_kv https_proxy)
+    [ -n "$_env_proxy" ] || _env_proxy=$(read_api_conf_kv HTTPS_PROXY)
+    valid_api_proxy "$_env_proxy" && API_PROXY="$_env_proxy" || true
+fi
+_SEARCH_TOKEN=""
+
 valid_ip() {
     printf '%s\n' "$1" | awk -F. 'NF != 4 { exit 1 } {for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1}'
 }
@@ -75,6 +142,72 @@ resolve_direct_ip() {
     '
 }
 
+probe_search_catalog() {
+    _acc_ip=${1:-}
+    _api_ip=${2:-}
+    [ -n "$API_CLIENT_ID" ] && [ -n "$API_CLIENT_SECRET" ] || return 0
+    [ -z "$API_PROXY" ] || return 0
+    _net_tmp="${TMPDIR:-/tmp}/soloist-net-probe.$$"
+    if [ -z "$_SEARCH_TOKEN" ]; then
+        if [ -n "$_acc_ip" ]; then
+            valid_ip "$_acc_ip" || return 1
+            _tok_code=$("$CURL_BIN" --noproxy '*' -sS -o "$_net_tmp" --connect-timeout 2 --max-time 4 \
+                --resolve "accounts.spotify.com:443:$_acc_ip" \
+                -w '%{http_code}' -X POST \
+                -H 'Content-Type: application/x-www-form-urlencoded' \
+                --data-urlencode 'grant_type=client_credentials' \
+                --data-urlencode "client_id=$API_CLIENT_ID" \
+                --data-urlencode "client_secret=$API_CLIENT_SECRET" \
+                'https://accounts.spotify.com/api/token' 2>/dev/null) || { rm -f "$_net_tmp"; return 1; }
+        else
+            _tok_code=$("$CURL_BIN" --noproxy '*' -sS -o "$_net_tmp" --connect-timeout 2 --max-time 4 \
+                -w '%{http_code}' -X POST \
+                -H 'Content-Type: application/x-www-form-urlencoded' \
+                --data-urlencode 'grant_type=client_credentials' \
+                --data-urlencode "client_id=$API_CLIENT_ID" \
+                --data-urlencode "client_secret=$API_CLIENT_SECRET" \
+                'https://accounts.spotify.com/api/token' 2>/dev/null) || { rm -f "$_net_tmp"; return 1; }
+        fi
+        case "$_tok_code" in
+            200)
+                _SEARCH_TOKEN=$(sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_net_tmp" 2>/dev/null | head -n 1)
+                rm -f "$_net_tmp"
+                case "$_SEARCH_TOKEN" in
+                    ''|*[!A-Za-z0-9._~+/=-]*) _SEARCH_TOKEN=""; return 0 ;;
+                esac
+                ;;
+            403|5??|000|'')
+                rm -f "$_net_tmp"
+                return 1
+                ;;
+            *)
+                rm -f "$_net_tmp"
+                return 0
+                ;;
+        esac
+    fi
+    if [ -n "$_api_ip" ]; then
+        valid_ip "$_api_ip" || return 1
+        _srch_code=$("$CURL_BIN" --noproxy '*' -sS -o "$_net_tmp" --connect-timeout 2 --max-time 4 \
+            --resolve "api.spotify.com:443:$_api_ip" \
+            -w '%{http_code}' -H "Authorization: Bearer $_SEARCH_TOKEN" \
+            'https://api.spotify.com/v1/search?q=a&type=track&limit=1' 2>/dev/null) || { rm -f "$_net_tmp"; return 1; }
+    else
+        _srch_code=$("$CURL_BIN" --noproxy '*' -sS -o "$_net_tmp" --connect-timeout 2 --max-time 4 \
+            -w '%{http_code}' -H "Authorization: Bearer $_SEARCH_TOKEN" \
+            'https://api.spotify.com/v1/search?q=a&type=track&limit=1' 2>/dev/null) || { rm -f "$_net_tmp"; return 1; }
+    fi
+    rm -f "$_net_tmp"
+    case "$_srch_code" in
+        200|429) return 0 ;;
+        403)
+            echo "[network] Spotify catalog search blocked (HTTP 403) via ${_api_ip:-direct}" >&2
+            return 1
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 probe_direct() {
     _exclude=${1:-}
     if [ "$HOSTS_FILE" != /etc/hosts ] && [ -z "${SOLOIST_RESOLV_CONF:-}" ] && [ "${SOLOIST_NET_RESOLVE_DIRECT:-0}" != 1 ]; then
@@ -87,14 +220,16 @@ probe_direct() {
     [ -n "$_ip_api" ] && [ -n "$_ip_acc" ] && [ -n "$_ip_spc" ] || return 1
     probe_endpoint "$_ip_api" api.spotify.com 'https://api.spotify.com/v1/me' '|200|401|' &&
     probe_endpoint "$_ip_acc" accounts.spotify.com 'https://accounts.spotify.com/api/token' '|200|400|401|405|' &&
-    probe_endpoint "$_ip_spc" spclient.wg.spotify.com 'https://spclient.wg.spotify.com/' '|200|401|404|'
+    probe_endpoint "$_ip_spc" spclient.wg.spotify.com 'https://spclient.wg.spotify.com/' '|200|401|404|' &&
+    probe_search_catalog "$_ip_acc" "$_ip_api"
 }
 
 probe() {
     ip=${1:-}
     probe_endpoint "$ip" api.spotify.com 'https://api.spotify.com/v1/me' '|200|401|' &&
     probe_endpoint "$ip" accounts.spotify.com 'https://accounts.spotify.com/api/token' '|200|400|401|405|' &&
-    probe_endpoint "$ip" spclient.wg.spotify.com 'https://spclient.wg.spotify.com/' '|200|401|404|'
+    probe_endpoint "$ip" spclient.wg.spotify.com 'https://spclient.wg.spotify.com/' '|200|401|404|' &&
+    probe_search_catalog "$ip" "$ip"
 }
 
 current_ip() {
@@ -211,6 +346,7 @@ status_cmd() {
     [ -n "$mode" ] || mode=off
     ip=$(current_ip || true)
     printf 'mode=%s\nproxy=%s\n' "$mode" "${ip:-none}"
+    [ -z "$API_PROXY" ] || printf 'api_proxy=%s\n' "$(mask_proxy_url "$API_PROXY")"
 }
 
 case "${1:-check}" in

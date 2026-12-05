@@ -51,6 +51,7 @@ esac
 ''')
     executable(app / "bin/curl", r'''#!/bin/sh
 method=GET
+[ -z "${TEST_CURL_ARGS:-}" ] || printf '%s\n' "$*" >> "$TEST_CURL_ARGS"
 while [ "$#" -gt 0 ]; do
     case "$1" in -o) shift; dst=$1;; -X) shift; method=$1;; https:*) url=$1;; esac
     shift
@@ -66,7 +67,11 @@ case "$url" in
         printf '%s' "${TEST_ACCOUNT_HTTP:-200}";;
     */v1/me)
         echo me >> "$TEST_CALLS"
-        printf '{"id":"cached_user_99"}' > "$dst"
+        if [ "${TEST_ME_HTTP:-200}" = "403" ] && [ -n "${TEST_GEO_BODY:-}" ]; then
+            printf '{"error":{"status":403,"message":"Spotify is unavailable in this country"}}' > "$dst"
+        else
+            printf '{"id":"cached_user_99"}' > "$dst"
+        fi
         printf '%s' "${TEST_ME_HTTP:-200}";;
     */library/contains)
         if [ -f "$TEST_SAVED" ]; then printf '[true]'; else printf '[false]'; fi > "$dst"
@@ -196,3 +201,29 @@ esac
     assert run_ctl("unlike-current", "1").returncode != 0
     assert calls.read_text().splitlines() == ["refresh", "refresh"]
     print("PASS invalid_grant discards saved login and subsequent requests do not retry it")
+
+    # SPOTIFY_API_PROXY passes --proxy without --resolve, and geo 403 maps to geo TTS
+    curl_args = app / "curl_args"
+    hosts_geo = app / "hosts_geo"
+    hosts_geo.write_text("# BEGIN SOLOIST SPOTIFY PROXY\n5.175.161.40 api.spotify.com\n# END SOLOIST SPOTIFY PROXY\n")
+    (app / "spotify-network.sh-unused").write_text("")
+    shutil.copyfile(ROOT / "scripts/spotify-network.sh", app / "scripts/spotify-network.sh")
+    (app / "spotify_api.conf").write_text(
+        "SPOTIFY_CLIENT_ID=test\nSPOTIFY_CLIENT_SECRET=test\n"
+        "SPOTIFY_API_PROXY='socks5h://127.0.0.1:18081'\n"
+    )
+    authorize(int(time.time()) + 3600)
+    gen = (requests / "generation").read_text().strip()
+    (requests / "tts").unlink(missing_ok=True)
+    res_geo = run_lib(
+        "play-liked", gen, "0", "0",
+        TEST_ME_HTTP="403", TEST_GEO_BODY="1",
+        TEST_CURL_ARGS=str(curl_args),
+        SOLOIST_HOSTS_FILE=str(hosts_geo),
+    )
+    assert res_geo.returncode != 0
+    assert (requests / "tts").read_text().strip() == "geo", (requests / "tts").read_text()
+    assert auth.exists(), "geo 403 must keep saved OAuth login"
+    cargs = curl_args.read_text()
+    assert "--proxy socks5h://127.0.0.1:18081" in cargs and "--resolve" not in cargs, cargs
+    print("PASS library SPOTIFY_API_PROXY and geo 403 TTS mapping")

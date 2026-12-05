@@ -76,7 +76,7 @@ else
     DATA_ROOT="${SOLOIST_DATA_ROOT:-$BASE_DIR/data}"
 fi
 
-SOLOIST_VERSION="v1.6.1"
+SOLOIST_VERSION="v1.6.2"
 if [ -f "$BASE_DIR/version" ]; then
     _ver_line=$(head -n 1 "$BASE_DIR/version" 2>/dev/null || true)
     [ -z "$_ver_line" ] || SOLOIST_VERSION="$_ver_line"
@@ -227,6 +227,25 @@ valid_ip() {
     printf '%s\n' "$1" | awk -F. 'NF != 4 { exit 1 } {for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1}'
 }
 
+valid_api_proxy() {
+    case "${1:-}" in
+        ''|*[[:space:]\'\"\`\$\\\;\|\&\<\>]*) return 1 ;;
+        socks5h://*|socks5://*|socks4a://*|socks4://*|http://*|https://*)
+            _vp_rest=${1#*://}
+            [ -n "$_vp_rest" ] && [ "${_vp_rest#/}" = "$_vp_rest" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+mask_proxy_url() {
+    case "${1:-}" in
+        '') printf 'не задан' ;;
+        *://*:*@*|*://*@*) printf '%s://***@%s' "${1%%://*}" "${1#*@}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 normalize_favorites_uri() {
     _raw=$(trim_ws "$1")
     case "$_raw" in
@@ -293,7 +312,7 @@ read_conf_kv() {
     _key="$2"
     [ -r "$_file" ] || return 0
     LC_ALL=C awk -v key="$_key" '
-        $0 ~ "^[ \t]*" key "=" {
+        $0 ~ "^[ \t]*(export[ \t]+)?" key "=" {
             v = substr($0, index($0, "=") + 1)
             sub(/[ \t]*#.*$/, "", v)
             gsub(/^[ \t]+|[ \t\r]+$/, "", v)
@@ -318,6 +337,7 @@ DEVICE_NAME=""
 CLIENT_ID=""
 CLIENT_SECRET=""
 SPOTIFY_MARKET=""
+SPOTIFY_API_PROXY=""
 CLEARED_WEB_API=0
 
 OAUTH_CONNECTED=0
@@ -361,6 +381,8 @@ load_existing_state() {
         CLIENT_SECRET=$(read_conf_kv "$_api_conf" SPOTIFY_CLIENT_SECRET)
         _m=$(read_conf_kv "$_api_conf" SPOTIFY_MARKET)
         case "$_m" in [A-Za-z][A-Za-z]) SPOTIFY_MARKET=$(printf '%s' "$_m" | tr '[:lower:]' '[:upper:]') ;; esac
+        _px=$(read_conf_kv "$_api_conf" SPOTIFY_API_PROXY)
+        valid_api_proxy "$_px" && SPOTIFY_API_PROXY="$_px" || true
 
         _lv=$(read_conf_kv "$_api_conf" LED_VISUALIZER | tr '[:upper:]' '[:lower:]')
         case "$_lv" in
@@ -912,7 +934,11 @@ perform_oauth_exchange() {
 
     _curl_base='-sS --connect-timeout 5 --max-time 20'
     _resolve_opts=""
-    if valid_ip "${_proxy_ip:-}"; then
+    if [ -n "$SPOTIFY_API_PROXY" ]; then
+        _resolve_opts="--proxy $SPOTIFY_API_PROXY"
+    elif [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then
+        _resolve_opts=""
+    elif valid_ip "${_proxy_ip:-}"; then
         _resolve_opts="--resolve api.spotify.com:443:$_proxy_ip --resolve accounts.spotify.com:443:$_proxy_ip"
     fi
 
@@ -923,7 +949,8 @@ perform_oauth_exchange() {
         "$_token_url" 2>/dev/null) || _http=000
 
     # If direct access failed (blocked region) and no proxy active yet, try working SNI candidate
-    if [ -z "$_resolve_opts" ] && [ "$NETWORK_MODE" = "auto" ] && \
+    if [ -z "$_resolve_opts" ] && [ -z "${https_proxy:-}${HTTPS_PROXY:-}" ] && \
+       [ "$NETWORK_MODE" = "auto" ] && \
        [ -z "${SOLOIST_TUI_OAUTH_TOKEN_URL:-}" ] && \
        { [ "$_http" = "000" ] || [ "$_http" = "403" ]; }; then
         if _found_ip=$(find_working_sni_ip); then
@@ -1241,6 +1268,30 @@ run_network_probe_view() {
     pause_any_key
 }
 
+edit_api_proxy_flow() {
+    tty_cooked
+    printf '\n%sПрокси Web API (SPOTIFY_API_PROXY)%s\n' "$BOLD" "$NC"
+    printf '  Используется для голосового поиска и OAuth (напр. socks5h://127.0.0.1:18081 или http://...).\n'
+    printf '  Сейчас: %s%s%s\n' "$CYAN" "$(mask_proxy_url "$SPOTIFY_API_PROXY")" "$NC"
+    if ! prompt_line "  URL прокси ('clear' для сброса или Enter): "; then
+        return 1
+    fi
+    if [ -z "$PROMPT_VAL" ]; then
+        return 0
+    fi
+    if [ "$PROMPT_VAL" = "clear" ] || [ "$PROMPT_VAL" = "-" ] || [ "$PROMPT_VAL" = "off" ]; then
+        SPOTIFY_API_PROXY=""
+        set_flash ok "Прокси Web API отключён"
+        return 0
+    fi
+    if valid_api_proxy "$PROMPT_VAL"; then
+        SPOTIFY_API_PROXY="$PROMPT_VAL"
+        set_flash ok "SPOTIFY_API_PROXY=$(mask_proxy_url "$SPOTIFY_API_PROXY")"
+    else
+        set_flash err "Неверный URL прокси (пример: socks5h://127.0.0.1:18081)"
+    fi
+}
+
 screen_network() {
     _n_idx=1
     while :; do
@@ -1254,21 +1305,28 @@ screen_network() {
         else
             _b1="[${YELLOW}off (VPN на роутере)${NC}]"
         fi
-        _b2="[${CYAN}${NETWORK_PROBE_MSG:-проверить}${NC}]"
+        if [ -n "$SPOTIFY_API_PROXY" ]; then
+            _b2="[${CYAN}$(mask_proxy_url "$SPOTIFY_API_PROXY")${NC}]"
+        else
+            _b2="[${DIM}не задан${NC}]"
+        fi
+        _b3="[${CYAN}${NETWORK_PROBE_MSG:-проверить}${NC}]"
 
         draw_item 1 "$_n_idx" "Режим SOLOIST_NETWORK_MODE" "$_b1"
-        draw_item 2 "$_n_idx" "Проверить доступность Spotify API" "$_b2"
-        draw_item 3 "$_n_idx" "Назад в главное меню" ""
+        draw_item 2 "$_n_idx" "Прокси Web API (SPOTIFY_API_PROXY)" "$_b2"
+        draw_item 3 "$_n_idx" "Проверить доступность Spotify API" "$_b3"
+        draw_item 4 "$_n_idx" "Назад в главное меню" ""
 
         case "$_n_idx" in
             1) _hint="[Space/Enter] Переключить между auto (автоподбор SNI-прокси) и off." ;;
-            2) _hint="Проверить прямой доступ к Spotify API и найти рабочий SNI-прокси." ;;
-            3) _hint="Вернуться в главное меню." ;;
+            2) _hint="[Enter] Указать SOCKS5/HTTP-прокси только для Web API и OAuth (напр. socks5h://127.0.0.1:18081)." ;;
+            3) _hint="Проверить прямой доступ к Spotify API и найти рабочий SNI-прокси." ;;
+            4) _hint="Вернуться в главное меню." ;;
         esac
         draw_footer_hint "$_hint"
 
         _n_k=$(read_key)
-        nav_step "$_n_idx" 3 "$_n_k"
+        nav_step "$_n_idx" 4 "$_n_k"
         _n_idx="$NAV_IDX"
 
         case "$NAV_ACTION" in
@@ -1285,8 +1343,9 @@ screen_network() {
                         if [ "$NETWORK_MODE" = "auto" ]; then NETWORK_MODE="off"; else NETWORK_MODE="auto"; fi
                         set_flash info "SNI-прокси: $NETWORK_MODE"
                         ;;
-                    2) run_network_probe_view ;;
-                    3) return 0 ;;
+                    2) edit_api_proxy_flow || return 0 ;;
+                    3) run_network_probe_view ;;
+                    4) return 0 ;;
                 esac
                 ;;
         esac
@@ -1468,7 +1527,8 @@ show_config_details() {
     fi
 
     if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
-       [ -n "$SPOTIFY_MARKET" ] || [ "$LED_VISUALIZER" != "white" ] || \
+       [ -n "$SPOTIFY_MARKET" ] || [ -n "$SPOTIFY_API_PROXY" ] || \
+       [ "$LED_VISUALIZER" != "white" ] || \
        [ "$LED_ANIMATIONS" != "on" ] || [ "$VOICE_MODE" != "spotify" ]; then
         printf '  %s── %s/spotify_api.conf (права 600) ──%s\n' "$CYAN" "$CONF_DIR" "$NC"
         if [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; then
@@ -1476,6 +1536,7 @@ show_config_details() {
             printf "     SPOTIFY_CLIENT_SECRET='%s'\n" "$(mask_secret "$CLIENT_SECRET")"
         fi
         [ -z "$SPOTIFY_MARKET" ] || printf "     SPOTIFY_MARKET='%s'\n" "$SPOTIFY_MARKET"
+        [ -z "$SPOTIFY_API_PROXY" ] || printf "     SPOTIFY_API_PROXY='%s'\n" "$(mask_proxy_url "$SPOTIFY_API_PROXY")"
         [ "$LED_VISUALIZER" = "white" ] || printf "     LED_VISUALIZER='%s'\n" "$LED_VISUALIZER"
         [ "$LED_ANIMATIONS" = "on" ] || printf "     LED_ANIMATIONS='%s'\n" "$LED_ANIMATIONS"
         [ "$VOICE_MODE" = "spotify" ] || printf "     VOICE_MODE='%s'\n" "$VOICE_MODE"
@@ -1524,6 +1585,7 @@ export_install_vars() {
             printf "CLIENT_ID='%s'\n" "$(sq_escape "$CLIENT_ID")"
             printf "CLIENT_SECRET='%s'\n" "$(sq_escape "$CLIENT_SECRET")"
             printf "SAVED_MARKET='%s'\n" "$(sq_escape "$SPOTIFY_MARKET")"
+            printf "TUI_API_PROXY='%s'\n" "$(sq_escape "$SPOTIFY_API_PROXY")"
             printf "ENABLE_SNI_PROXY='%s'\n" "$_sni"
             printf "TUI_FAVORITES_URI='%s'\n" "$(sq_escape "$FAVORITES_URI")"
             printf "TUI_FAVORITES_CHANGED='%s'\n" "$FAVORITES_CHANGED"
@@ -1631,7 +1693,8 @@ apply_setup_config() {
     fi
 
     if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
-       [ -n "$SPOTIFY_MARKET" ] || [ "$LED_VISUALIZER" != "white" ] || \
+       [ -n "$SPOTIFY_MARKET" ] || [ -n "$SPOTIFY_API_PROXY" ] || \
+       [ "$LED_VISUALIZER" != "white" ] || \
        [ "$LED_ANIMATIONS" != "on" ] || [ "$VOICE_MODE" != "spotify" ]; then
         (
             umask 077
@@ -1642,6 +1705,7 @@ apply_setup_config() {
                     printf "SPOTIFY_CLIENT_SECRET='%s'\n" "$CLIENT_SECRET"
                 fi
                 [ -z "$SPOTIFY_MARKET" ] || printf "SPOTIFY_MARKET='%s'\n" "$SPOTIFY_MARKET"
+                [ -z "$SPOTIFY_API_PROXY" ] || printf "SPOTIFY_API_PROXY='%s'\n" "$(sq_escape "$SPOTIFY_API_PROXY")"
                 [ "$LED_VISUALIZER" = "white" ] || printf "LED_VISUALIZER='%s'\n" "$LED_VISUALIZER"
                 [ "$LED_ANIMATIONS" = "on" ] || printf "LED_ANIMATIONS='%s'\n" "$LED_ANIMATIONS"
                 [ "$VOICE_MODE" = "spotify" ] || printf "VOICE_MODE='%s'\n" "$VOICE_MODE"
@@ -1800,6 +1864,9 @@ screen_install() {
             printf '  • Плейлист избранного: не задан\n'
         fi
         printf '  • Сеть (SNI-прокси):  %s\n' "$NETWORK_MODE"
+        if [ -n "$SPOTIFY_API_PROXY" ]; then
+            printf '  • Прокси Web API:     %s%s%s\n' "$CYAN" "$(mask_proxy_url "$SPOTIFY_API_PROXY")" "$NC"
+        fi
         printf '  • LED / Голос:        LED=%s • анимации=%s • режим=%s\n' \
             "$LED_VISUALIZER" "$LED_ANIMATIONS" "$VOICE_MODE"
 

@@ -270,11 +270,12 @@ if [ -f "$SCRIPT_DIR/scripts/soloist-cli" ]; then
     ln -sf "$INSTALL_DIR/bin/soloist-cli" /data/opt/bin/soloistctl 2>/dev/null || true
 fi
 
-printf "v1.6.1\n" > "$INSTALL_DIR/version"
+printf "v1.6.2\n" > "$INSTALL_DIR/version"
 
 # Spotify Search API, LED, and Voice Mode Credentials
 if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
-   [ -n "${SAVED_MARKET:-}" ] || [ "${TUI_LED_VISUALIZER:-white}" != "white" ] || \
+   [ -n "${SAVED_MARKET:-}" ] || [ -n "${TUI_API_PROXY:-}" ] || \
+   [ "${TUI_LED_VISUALIZER:-white}" != "white" ] || \
    [ "${TUI_LED_ANIMATIONS:-on}" != "on" ] || [ "${TUI_VOICE_MODE:-spotify}" != "spotify" ]; then
     (
         umask 077
@@ -285,6 +286,9 @@ if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
             fi
             if [ -n "${SAVED_MARKET:-}" ]; then
                 printf 'SPOTIFY_MARKET="%s"\n' "$SAVED_MARKET"
+            fi
+            if [ -n "${TUI_API_PROXY:-}" ]; then
+                printf 'SPOTIFY_API_PROXY="%s"\n' "$TUI_API_PROXY"
             fi
             [ "${TUI_LED_VISUALIZER:-white}" = "white" ] || printf 'LED_VISUALIZER="%s"\n' "$TUI_LED_VISUALIZER"
             [ "${TUI_LED_ANIMATIONS:-on}" = "on" ] || printf 'LED_ANIMATIONS="%s"\n' "$TUI_LED_ANIMATIONS"
@@ -455,11 +459,37 @@ for i in \$(seq 1 45); do
 done
 sleep 2
 
+_clk_elapsed=0
+while [ "\$(date +%Y 2>/dev/null || echo 1970)" -lt 2025 ] && [ "\$_clk_elapsed" -lt 180 ]; do
+    sleep 2
+    _clk_elapsed=\$((_clk_elapsed + 2))
+done
+
 CARD_NAME=\$(awk -F'[][]' '/\\[/{gsub(/[[:space:]]/, "", \$2); if (\$2 != "") {print \$2; exit}}' /proc/asound/cards 2>/dev/null || true)
 [ -n "\$CARD_NAME" ] || CARD_NAME="default"
 case "$DT_COMPAT" in
     *plum*)
-        export APULSE_PLAYBACK_DEVICE="sysdefault:CARD=\$CARD_NAME"
+        _plum_alsa="\${SOLOIST_PLUM_ALSA_CONF:-/tmp/soloist_cache/alsa-plum.conf}"
+        mkdir -p "\$(dirname "\$_plum_alsa")" 2>/dev/null || true
+        if cat << PLUM_ALSA_EOF > "\$_plum_alsa" 2>/dev/null
+</usr/share/alsa/alsa.conf>
+
+pcm.soloist48 {
+    type plug
+    slave {
+        pcm "sysdefault:CARD=\$CARD_NAME"
+        rate 48000
+        format S16_LE
+        channels 2
+    }
+}
+PLUM_ALSA_EOF
+        then
+            export APULSE_PLAYBACK_DEVICE="soloist48"
+            export ALSA_CONFIG_PATH="\$_plum_alsa"
+        else
+            export APULSE_PLAYBACK_DEVICE="sysdefault:CARD=\$CARD_NAME"
+        fi
         export APULSE_EXTERNAL_VOLUME=0
         ;;
     *)
