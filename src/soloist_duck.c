@@ -43,6 +43,12 @@ typedef int (*fn_set_channels)(void *, void *, unsigned int);
 typedef int (*fn_set_rate)(void *, void *, unsigned int, int);
 typedef int (*fn_set_rate_near)(void *, void *, unsigned int *, int *);
 typedef long (*fn_writei)(void *, const void *, unsigned long);
+typedef int (*fn_sw_params)(void *, void *);
+typedef int (*fn_sw_get_boundary)(const void *, unsigned long *);
+typedef int (*fn_sw_set_ulong)(void *, void *, unsigned long);
+typedef int (*fn_prepare)(void *);
+typedef int (*fn_state)(void *);
+typedef int (*fn_start)(void *);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static fn_set_format g_orig_set_format = NULL;
@@ -50,6 +56,17 @@ static fn_set_channels g_orig_set_channels = NULL;
 static fn_set_rate g_orig_set_rate = NULL;
 static fn_set_rate_near g_orig_set_rate_near = NULL;
 static fn_writei g_orig_writei = NULL;
+static fn_sw_params g_orig_sw_params = NULL;
+static fn_sw_get_boundary g_orig_sw_get_boundary = NULL;
+static fn_sw_set_ulong g_orig_sw_set_stop = NULL;
+static fn_sw_set_ulong g_orig_sw_set_sil_thr = NULL;
+static fn_sw_set_ulong g_orig_sw_set_sil_sz = NULL;
+static fn_sw_set_ulong g_orig_sw_set_start = NULL;
+static fn_prepare g_orig_prepare = NULL;
+static fn_state g_orig_state = NULL;
+static fn_start g_orig_start = NULL;
+static int g_dmix_fix_checked = 0;
+static int g_dmix_fix_enabled = 0;
 
 static const struct soloist_duck_shm *g_shm = NULL;
 static int64_t g_last_open_try_ms = -1000;
@@ -72,12 +89,32 @@ static void *resolve_next(const char *sym, const char *ver) {
     return p ? p : dlsym(RTLD_NEXT, sym);
 }
 
+static void *resolve_alsa_any(const char *sym) {
+    void *p = dlvsym(RTLD_NEXT, sym, "ALSA_0.9");
+    if (!p) p = dlvsym(RTLD_NEXT, sym, "ALSA_0.9.0rc4");
+    return p ? p : dlsym(RTLD_NEXT, sym);
+}
+
 static void resolve_originals_locked(void) {
     if (!g_orig_set_format) g_orig_set_format = (fn_set_format)resolve_next("snd_pcm_hw_params_set_format", "ALSA_0.9");
     if (!g_orig_set_channels) g_orig_set_channels = (fn_set_channels)resolve_next("snd_pcm_hw_params_set_channels", "ALSA_0.9");
     if (!g_orig_set_rate) g_orig_set_rate = (fn_set_rate)resolve_next("snd_pcm_hw_params_set_rate", "ALSA_0.9");
     if (!g_orig_set_rate_near) g_orig_set_rate_near = (fn_set_rate_near)resolve_next("snd_pcm_hw_params_set_rate_near", "ALSA_0.9.0rc4");
     if (!g_orig_writei) g_orig_writei = (fn_writei)resolve_next("snd_pcm_writei", "ALSA_0.9");
+    if (!g_orig_sw_params) g_orig_sw_params = (fn_sw_params)resolve_alsa_any("snd_pcm_sw_params");
+    if (!g_orig_sw_get_boundary) g_orig_sw_get_boundary = (fn_sw_get_boundary)resolve_alsa_any("snd_pcm_sw_params_get_boundary");
+    if (!g_orig_sw_set_stop) g_orig_sw_set_stop = (fn_sw_set_ulong)resolve_alsa_any("snd_pcm_sw_params_set_stop_threshold");
+    if (!g_orig_sw_set_sil_thr) g_orig_sw_set_sil_thr = (fn_sw_set_ulong)resolve_alsa_any("snd_pcm_sw_params_set_silence_threshold");
+    if (!g_orig_sw_set_sil_sz) g_orig_sw_set_sil_sz = (fn_sw_set_ulong)resolve_alsa_any("snd_pcm_sw_params_set_silence_size");
+    if (!g_orig_sw_set_start) g_orig_sw_set_start = (fn_sw_set_ulong)resolve_alsa_any("snd_pcm_sw_params_set_start_threshold");
+    if (!g_orig_prepare) g_orig_prepare = (fn_prepare)resolve_alsa_any("snd_pcm_prepare");
+    if (!g_orig_state) g_orig_state = (fn_state)resolve_alsa_any("snd_pcm_state");
+    if (!g_orig_start) g_orig_start = (fn_start)resolve_alsa_any("snd_pcm_start");
+    if (!g_dmix_fix_checked) {
+        const char *env = getenv("SOLOIST_DMIX_FIX");
+        g_dmix_fix_enabled = (env && strcmp(env, "1") == 0);
+        g_dmix_fix_checked = 1;
+    }
 }
 
 static void ensure_shm_mapped_locked(int64_t now) {
@@ -317,5 +354,47 @@ long snd_pcm_writei(void *pcm, const void *buffer, unsigned long size) {
         if (rc > 0) apply_duck_gain(g_scratch, (const uint8_t *)buffer, (size_t)rc, st, busy);
     }
     pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
+int snd_pcm_sw_params(void *pcm, void *params) {
+    pthread_mutex_lock(&g_lock);
+    resolve_originals_locked();
+    int dmix_fix = g_dmix_fix_enabled;
+    fn_sw_params orig_sw = g_orig_sw_params;
+    fn_sw_get_boundary orig_get_boundary = g_orig_sw_get_boundary;
+    fn_sw_set_ulong orig_set_stop = g_orig_sw_set_stop;
+    fn_sw_set_ulong orig_set_sil_thr = g_orig_sw_set_sil_thr;
+    fn_sw_set_ulong orig_set_sil_sz = g_orig_sw_set_sil_sz;
+    fn_sw_set_ulong orig_set_start = g_orig_sw_set_start;
+    pthread_mutex_unlock(&g_lock);
+
+    if (!orig_sw) return -1;
+    if (dmix_fix && orig_get_boundary) {
+        unsigned long boundary = 0;
+        if (orig_get_boundary(params, &boundary) == 0 && boundary > 0) {
+            if (orig_set_stop) orig_set_stop(pcm, params, boundary);
+            if (orig_set_sil_thr) orig_set_sil_thr(pcm, params, 0);
+            if (orig_set_sil_sz) orig_set_sil_sz(pcm, params, boundary);
+            if (orig_set_start) orig_set_start(pcm, params, 1);
+        }
+    }
+    return orig_sw(pcm, params);
+}
+
+int snd_pcm_prepare(void *pcm) {
+    pthread_mutex_lock(&g_lock);
+    resolve_originals_locked();
+    int dmix_fix = g_dmix_fix_enabled;
+    fn_prepare orig_prepare = g_orig_prepare;
+    fn_state orig_state = g_orig_state;
+    fn_start orig_start = g_orig_start;
+    pthread_mutex_unlock(&g_lock);
+
+    if (!orig_prepare) return -1;
+    int rc = orig_prepare(pcm);
+    if (dmix_fix && rc == 0 && orig_start && orig_state && orig_state(pcm) == 2 /* SND_PCM_STATE_PREPARED */) {
+        (void)orig_start(pcm);
+    }
     return rc;
 }

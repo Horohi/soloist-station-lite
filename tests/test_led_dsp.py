@@ -193,6 +193,11 @@ static char g_last_trig_str[32] = {{0}};
 static int g_trig_writes = 0;
 
 static int64_t now_ms(void) {{ return g_mock_now; }}
+static int sys_open(const char *p, int f, int m) {{ (void)p; (void)f; (void)m; return -1; }}
+static long sys_read(int fd, void *b, unsigned long c) {{ (void)fd; (void)b; (void)c; return 0; }}
+static int sys_close(int fd) {{ (void)fd; return 0; }}
+static void sn3236_write_all_off(void) {{}}
+static void sn3236_flush_if_dirty(void) {{}}
 static int sys_shmget(int k, int sz, int flg) {{ (void)k; (void)sz; (void)flg; return g_mock_shmid; }}
 static void *sys_shmat(int id, const void *addr, int flg) {{ (void)id; (void)addr; (void)flg; return g_mock_shm; }}
 static int sys_shmdt(const void *p) {{ (void)p; return 0; }}

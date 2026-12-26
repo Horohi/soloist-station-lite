@@ -121,15 +121,23 @@ PLUM_ALSA_EOF
         : "${APULSE_PLAYBACK_DEVICE:=sysdefault:CARD=$CARD_NAME}"
         : "${APULSE_EXTERNAL_VOLUME:=0}"
         ;;
+    *cucumber*|*amlogic,a5*|*amlogic,\ a5*)
+        : "${APULSE_PLAYBACK_DEVICE:=plug:default}"
+        : "${APULSE_EXTERNAL_VOLUME:=1}"
+        : "${APULSE_YIELD_PATH:=/tmp/soloist.yield.disabled}"
+        : "${SOLOIST_DMIX_FIX:=1}"
+        ;;
     *)
         : "${APULSE_PLAYBACK_DEVICE:=plug:default}"
         : "${APULSE_EXTERNAL_VOLUME:=1}"
         ;;
 esac
 [ -z "${ALSA_CONFIG_PATH:-}" ] || export ALSA_CONFIG_PATH
+[ -z "${SOLOIST_DMIX_FIX:-}" ] || export SOLOIST_DMIX_FIX
 export APULSE_PLAYBACK_DEVICE APULSE_EXTERNAL_VOLUME
 export APULSE_DIAG=0
-export APULSE_YIELD_PATH=/tmp/soloist.yield
+: "${APULSE_YIELD_PATH:=/tmp/soloist.yield}"
+export APULSE_YIELD_PATH
 export ALSA_PLUGIN_DIR="$PKG_DIR/lib64/alsa-lib"
 export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt

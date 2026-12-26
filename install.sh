@@ -492,13 +492,20 @@ PLUM_ALSA_EOF
         fi
         export APULSE_EXTERNAL_VOLUME=0
         ;;
+    *cucumber*|*amlogic,a5*|*amlogic,\ a5*)
+        export APULSE_PLAYBACK_DEVICE="plug:default"
+        export APULSE_EXTERNAL_VOLUME=1
+        export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled
+        export SOLOIST_DMIX_FIX=1
+        ;;
     *)
         export APULSE_PLAYBACK_DEVICE="plug:default"
         export APULSE_EXTERNAL_VOLUME=1
         ;;
 esac
 export APULSE_DIAG=0
-export APULSE_YIELD_PATH=/tmp/soloist.yield
+: "\${APULSE_YIELD_PATH:=/tmp/soloist.yield}"
+export APULSE_YIELD_PATH
 export ALSA_PLUGIN_DIR=/data/opt/soloist/lib64/alsa-lib
 export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt

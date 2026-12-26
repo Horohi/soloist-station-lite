@@ -13,11 +13,14 @@ if [ -z "$COMPAT" ] && [ -f /proc/device-tree/compatible ]; then
     COMPAT=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)
 fi
 case "$COMPAT" in
-    *plum*) IS_PLUM=1; TARGET_EXTVOL=0 ;;
-    *) IS_PLUM=0; TARGET_EXTVOL=1 ;;
+    *plum*) IS_PLUM=1; IS_CUCUMBER=0; TARGET_EXTVOL=0; TARGET_YIELD="/tmp/soloist.yield" ;;
+    *cucumber*|*amlogic,a5*|*amlogic,\ a5*) IS_PLUM=0; IS_CUCUMBER=1; TARGET_EXTVOL=1; TARGET_YIELD="/tmp/soloist.yield.disabled" ;;
+    *) IS_PLUM=0; IS_CUCUMBER=0; TARGET_EXTVOL=1; TARGET_YIELD="/tmp/soloist.yield" ;;
 esac
 
 NEED_YIELD=0
+FIX_CUCUMBER_YIELD=0
+NEED_CUCUMBER_DMIX_FIX=0
 NEED_EXTVOL=0
 FIX_PLUM_EXTVOL=0
 FIX_PLUM_PCM=0
@@ -28,7 +31,14 @@ FIX_CARD_NAME=0
 LEGACY_CARD='CARD_NAME=$(cat /proc/asound/cards 2>/dev/null | awk '\''/\[/{print $2; exit}'\'' || echo "default")'
 LEGACY_PLUM_PCM='export APULSE_PLAYBACK_DEVICE="sysdefault:CARD=$CARD_NAME"'
 
-grep -q 'APULSE_YIELD_PATH=' "$START" 2>/dev/null || NEED_YIELD=1
+if ! grep -q 'APULSE_YIELD_PATH=' "$START" 2>/dev/null; then
+    NEED_YIELD=1
+elif [ "$IS_CUCUMBER" = 1 ] && grep -Fxq 'export APULSE_YIELD_PATH=/tmp/soloist.yield' "$START" 2>/dev/null; then
+    FIX_CUCUMBER_YIELD=1
+fi
+if [ "$IS_CUCUMBER" = 1 ] && ! grep -q 'SOLOIST_DMIX_FIX=' "$START" 2>/dev/null; then
+    NEED_CUCUMBER_DMIX_FIX=1
+fi
 if ! grep -q 'APULSE_EXTERNAL_VOLUME=' "$START" 2>/dev/null; then
     NEED_EXTVOL=1
 elif [ "$IS_PLUM" = 1 ] && grep -Fxq 'export APULSE_EXTERNAL_VOLUME=1' "$START" 2>/dev/null; then
@@ -51,12 +61,14 @@ fi
 
 if [ "$HAS_NOHUP" != 1 ]; then
     NEED_YIELD=0
+    NEED_CUCUMBER_DMIX_FIX=0
     NEED_EXTVOL=0
     NEED_DUCK=0
     NEED_ALSA_PLUGINS=0
 fi
 
-if [ "$NEED_YIELD" = 0 ] && [ "$NEED_EXTVOL" = 0 ] && [ "$FIX_PLUM_EXTVOL" = 0 ] &&
+if [ "$NEED_YIELD" = 0 ] && [ "$FIX_CUCUMBER_YIELD" = 0 ] && [ "$NEED_CUCUMBER_DMIX_FIX" = 0 ] &&
+   [ "$NEED_EXTVOL" = 0 ] && [ "$FIX_PLUM_EXTVOL" = 0 ] &&
    [ "$FIX_PLUM_PCM" = 0 ] && [ "$NEED_DUCK" = 0 ] && [ "$NEED_ALSA_PLUGINS" = 0 ] &&
    [ "$FIX_CARD_NAME" = 0 ]; then
     exit 0
@@ -71,6 +83,9 @@ SOLOIST_LEGACY_CARD="$LEGACY_CARD" \
 SOLOIST_LEGACY_PLUM_PCM="$LEGACY_PLUM_PCM" \
 awk \
     -v need_yield="$NEED_YIELD" \
+    -v target_yield="$TARGET_YIELD" \
+    -v fix_cucumber_yield="$FIX_CUCUMBER_YIELD" \
+    -v need_cucumber_dmix_fix="$NEED_CUCUMBER_DMIX_FIX" \
     -v need_extvol="$NEED_EXTVOL" \
     -v target_extvol="$TARGET_EXTVOL" \
     -v fix_plum_extvol="$FIX_PLUM_EXTVOL" \
@@ -102,7 +117,8 @@ END {
     for (i = 1; i <= NR; i++) {
         if (nohup_i > 0 && i == block_start) {
             if (need_extvol) print "export APULSE_EXTERNAL_VOLUME=" target_extvol
-            if (need_yield) print "export APULSE_YIELD_PATH=/tmp/soloist.yield"
+            if (need_yield) print "export APULSE_YIELD_PATH=" target_yield
+            if (need_cucumber_dmix_fix) print "export SOLOIST_DMIX_FIX=1"
             if (need_alsa_plugins) print "export ALSA_PLUGIN_DIR=\"" dir "/lib64/alsa-lib\""
             if (need_duck) {
                 print "DUCK_PRELOAD=\"\""
@@ -115,6 +131,10 @@ END {
         if (fix_card && lines[i] == legacy_card) {
             print "CARD_NAME=$(awk -F\047[][]\047 \047/\\[/{gsub(/[[:space:]]/, \"\", $2); if ($2 != \"\") {print $2; exit}}\047 /proc/asound/cards 2>/dev/null || true)"
             print "[ -n \"$CARD_NAME\" ] || CARD_NAME=\"default\""
+            continue
+        }
+        if (fix_cucumber_yield && lines[i] == "export APULSE_YIELD_PATH=/tmp/soloist.yield") {
+            print "export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled"
             continue
         }
         if (fix_plum_extvol && lines[i] == "export APULSE_EXTERNAL_VOLUME=1") {

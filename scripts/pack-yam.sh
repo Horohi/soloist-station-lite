@@ -89,6 +89,9 @@ fi
 
 if [ -d "$REPO_DIR/lib64" ]; then
     cp -RfL "$REPO_DIR/lib64/." "$STAGE_DIR/lib64/"
+    if [ -f "$STAGE_DIR/lib64/libpulse.so.0" ]; then
+        python3 "$REPO_DIR/scripts/patch-libpulse-dmix.py" "$STAGE_DIR/lib64/libpulse.so.0"
+    fi
 fi
 
 # Ensure zero symlinks remain inside staging tree (yam-publish pack rejects symlinks)

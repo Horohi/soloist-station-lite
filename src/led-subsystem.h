@@ -28,6 +28,8 @@ struct led_hardware_info {
     int is_zero_indexed; // 1 for cucumber (ring0..ring23), 0 for micro/plum/mini2 (ring1..ringN)
     char prefix[32];     // e.g. "/sys/class/leds/micro:"
     int is_plum;         // requires restoring trigger led_ring_fb
+    int is_sn3236;       // 1 for Station Mini 1 (YNDX-0004): SN3236 on /dev/i2c-0 addr 0x3c
+    int i2c_fd_plus1;    // 0 = closed, >0 = open fd + 1
 };
 
 static struct led_hardware_info g_led_hw = {0};
@@ -43,6 +45,8 @@ static int g_led_ring_dirty = 0;
 static int64_t g_last_led_tick_ms = 0;
 static uint8_t g_led_last_rgb[24][3] = {{0}};
 static int g_led_rgb_cache_valid = 0;
+static int g_sn3236_needs_init = 1;
+static int g_sn3236_frame_dirty = 0;
 #ifndef LED_FX_NONE
 #define LED_FX_NONE   0
 #define LED_FX_PLAY   1
@@ -60,11 +64,56 @@ static int64_t g_led_fx_last_play_ms = 0;
 static uint32_t g_bass_level = 0;
 static uint32_t g_treble_level = 0;
 static int32_t *g_audio_shm_ptr = 0;
+static int g_audio_shm_frames = 0;
 static uint32_t g_band_floor[3] = {0};
 static uint32_t g_band_peak[3] = {0};
 static int g_band_init[3] = {0};
 static int g_shm_is_32bit = 0;
 static uint32_t g_prev_zone_val[24] = {0};
+
+static unsigned long read_shm_size_bytes(int target_key, int target_shmid) {
+    int fd = sys_open("/proc/sysvipc/shm", 0, 0);
+    if (fd < 0) return 0;
+    char buf[8192];
+    unsigned long total = 0;
+    while (total < sizeof(buf) - 1) {
+        long n = sys_read(fd, buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (unsigned long)n;
+    }
+    sys_close(fd);
+    buf[total] = 0;
+
+    unsigned long i = 0;
+    // Skip header line
+    while (i < total && buf[i] != '\n') i++;
+    if (i < total) i++;
+
+    while (i < total) {
+        unsigned long cols[4] = {0, 0, 0, 0};
+        int c = 0;
+        while (c < 4 && i < total && buf[i] != '\n') {
+            while (i < total && (buf[i] == ' ' || buf[i] == '\t')) i++;
+            if (i >= total || buf[i] == '\n') break;
+            unsigned long v = 0;
+            int any = 0;
+            while (i < total && buf[i] >= '0' && buf[i] <= '9') {
+                v = v * 10 + (unsigned long)(buf[i] - '0');
+                any = 1;
+                i++;
+            }
+            if (!any) break;
+            cols[c++] = v;
+        }
+        while (i < total && buf[i] != '\n') i++;
+        if (i < total) i++;
+        if (c == 4 && cols[0] == (unsigned long)target_key &&
+            (target_shmid < 0 || cols[1] == (unsigned long)target_shmid)) {
+            return cols[3];
+        }
+    }
+    return 0;
+}
 
 static inline uint32_t isqrt(uint64_t n) {
     uint64_t root = 0;
@@ -84,11 +133,21 @@ static inline uint32_t isqrt(uint64_t n) {
 
 static void audio_shm_ensure_attached(void) {
     if (g_audio_shm_ptr) return;
-    int shmid = sys_shmget(0x401, 61440, 0444);
+    int shmid = sys_shmget(0x401, 0, 0444);
     if (shmid >= 0) {
-        void *ptr = sys_shmat(shmid, 0, 010000 /* SHM_RDONLY */);
-        if ((long)ptr > 0 && (long)ptr != -1) {
-            g_audio_shm_ptr = (int32_t *)ptr;
+        unsigned long shm_bytes = read_shm_size_bytes(0x401, shmid);
+        if (shm_bytes == 0) {
+            if (sys_shmget(0x401, 61440, 0444) >= 0) shm_bytes = 61440;
+            else if (sys_shmget(0x401, 32768, 0444) >= 0) shm_bytes = 32768;
+        }
+        if (shm_bytes >= 2048) {
+            int frames = (int)(shm_bytes / 8);
+            if (frames > 7680) frames = 7680;
+            void *ptr = sys_shmat(shmid, 0, 010000 /* SHM_RDONLY */);
+            if ((long)ptr > 0 && (long)ptr != -1) {
+                g_audio_shm_ptr = (int32_t *)ptr;
+                g_audio_shm_frames = frames;
+            }
         }
     }
 }
@@ -98,6 +157,7 @@ static void audio_shm_detach(void) {
         sys_shmdt(g_audio_shm_ptr);
         g_audio_shm_ptr = 0;
     }
+    g_audio_shm_frames = 0;
 }
 
 // Adaptive per-band baseline/peak envelope with noise gate and cubic gamma curve
@@ -264,6 +324,109 @@ static void build_led_path(char *dst, unsigned long max, const char *color, int 
     dst[p] = 0;
 }
 
+static int file_contains_substr(const char *path, const char *needle) {
+    if (!path || !needle || !needle[0]) return 0;
+    int fd = sys_open(path, 0, 0);
+    if (fd < 0) return 0;
+    char buf[512];
+    long n = sys_read(fd, buf, sizeof(buf) - 1);
+    sys_close(fd);
+    if (n <= 0) return 0;
+    for (long i = 0; i < n; i++) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[n] = '\0';
+    for (long i = 0; buf[i]; i++) {
+        long j = 0;
+        while (needle[j] && buf[i + j] == needle[j]) j++;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static int sn3236_open_bus(void) {
+    if (g_led_hw.i2c_fd_plus1 > 0) return g_led_hw.i2c_fd_plus1 - 1;
+    int fd = sys_open("/dev/i2c-0", 2 | 02000000 /* O_RDWR | O_CLOEXEC */, 0);
+    if (fd < 0) return -1;
+    if (sys_ioctl(fd, 0x0703 /* I2C_SLAVE */, (void *)(unsigned long)0x3c) < 0) {
+        if (sys_ioctl(fd, 0x0706 /* I2C_SLAVE_FORCE */, (void *)(unsigned long)0x3c) < 0) {
+            sys_close(fd);
+            return -1;
+        }
+    }
+    g_led_hw.i2c_fd_plus1 = fd + 1;
+    g_sn3236_needs_init = 1;
+    return fd;
+}
+
+static void sn3236_close_bus(void) {
+    if (g_led_hw.i2c_fd_plus1 > 0) {
+        sys_close(g_led_hw.i2c_fd_plus1 - 1);
+        g_led_hw.i2c_fd_plus1 = 0;
+    }
+    g_sn3236_needs_init = 1;
+}
+
+static int sn3236_ensure_init(int fd) {
+    if (!g_sn3236_needs_init) return 0;
+    uint8_t init_sd[2] = {0x00, 0x01};
+    uint8_t init_en[19];
+    init_en[0] = 0x26;
+    for (int i = 1; i < 19; i++) init_en[i] = 0x03;
+    uint8_t init_freq[2] = {0x4B, 0x01};
+    if (sys_write(fd, init_sd, sizeof(init_sd)) != (long)sizeof(init_sd) ||
+        sys_write(fd, init_en, sizeof(init_en)) != (long)sizeof(init_en) ||
+        sys_write(fd, init_freq, sizeof(init_freq)) != (long)sizeof(init_freq)) {
+        sn3236_close_bus();
+        return -1;
+    }
+    g_sn3236_needs_init = 0;
+    return 0;
+}
+
+static void sn3236_build_frame(uint8_t out[19], const uint8_t rgb[24][3]) {
+    static const uint8_t slot_zone[6] = {0, 5, 4, 3, 2, 1};
+    out[0] = 0x01;
+    for (int s = 0; s < 6; s++) {
+        int z = slot_zone[s];
+        out[1 + s * 3 + 0] = rgb[z][2]; // B
+        out[1 + s * 3 + 1] = rgb[z][1]; // G
+        out[1 + s * 3 + 2] = rgb[z][0]; // R
+    }
+}
+
+static void sn3236_flush_if_dirty(void) {
+    if (!g_led_hw.is_sn3236 || !g_sn3236_frame_dirty) return;
+    int fd = sn3236_open_bus();
+    if (fd < 0) return;
+    if (sn3236_ensure_init(fd) < 0) return;
+    uint8_t pwm[19];
+    sn3236_build_frame(pwm, g_led_last_rgb);
+    uint8_t upd[2] = {0x25, 0xaa};
+    if (sys_write(fd, pwm, sizeof(pwm)) != (long)sizeof(pwm) ||
+        sys_write(fd, upd, sizeof(upd)) != (long)sizeof(upd)) {
+        sn3236_close_bus();
+        return;
+    }
+    g_sn3236_frame_dirty = 0;
+}
+
+static void sn3236_write_all_off(void) {
+    int fd = sn3236_open_bus();
+    if (fd >= 0) {
+        uint8_t pwm[19];
+        for (int i = 0; i < 19; i++) pwm[i] = 0;
+        pwm[0] = 0x01;
+        uint8_t upd[2] = {0x25, 0xaa};
+        if (sys_write(fd, pwm, sizeof(pwm)) != (long)sizeof(pwm) ||
+            sys_write(fd, upd, sizeof(upd)) != (long)sizeof(upd)) {
+            sn3236_close_bus();
+        }
+    }
+    g_sn3236_needs_init = 1;
+    g_sn3236_frame_dirty = 0;
+}
+
 static void led_probe(void) {
     if (g_led_hw.probed) return;
     g_led_hw.probed = 1;
@@ -312,6 +475,32 @@ static void led_probe(void) {
         log_msg("[bridge] LEDs detected: Station Midi (24 RGB zones)\n");
         return;
     }
+    // Exclude screen devices (e.g. Station 2 Gowin LED panel on /dev/fb0)
+    int fb_fd = sys_open("/dev/fb0", 0, 0);
+    if (fb_fd >= 0) {
+        sys_close(fb_fd);
+        return;
+    }
+    int is_mini1 = file_contains_substr("/sys/bus/i2c/devices/1-001f/name", "ledring");
+    if (!is_mini1) {
+        int has_mini = file_contains_substr("/proc/device-tree/compatible", "yandexmini") ||
+                       file_contains_substr("/proc/device-tree/compatible", "station-mini");
+        if (has_mini &&
+            !file_contains_substr("/proc/device-tree/compatible", "mini2") &&
+            !file_contains_substr("/proc/device-tree/compatible", "mini3")) {
+            is_mini1 = 1;
+        }
+    }
+    if (is_mini1 && sn3236_open_bus() >= 0) {
+        g_led_hw.detected = 1;
+        g_led_hw.num_zones = 6;
+        g_led_hw.is_zero_indexed = 0;
+        g_led_hw.is_plum = 0;
+        g_led_hw.is_sn3236 = 1;
+        g_led_hw.prefix[0] = 0;
+        log_msg("[bridge] LEDs detected: Station Mini 1 (SN3236 I2C, 6 RGB zones)\n");
+        return;
+    }
 }
 
 static void led_reset_internal_state(void) {
@@ -331,6 +520,8 @@ static void led_reset_internal_state(void) {
     g_led_last_active = 0;
     g_led_rgb_cache_valid = 0;
     g_last_led_tick_ms = 0;
+    g_sn3236_needs_init = 1;
+    g_sn3236_frame_dirty = 0;
     /* g_led_ring_dirty is intentionally NOT cleared here: this runs whenever
      * Alice takes the LEDs for her own animation, while the last equalizer
      * frame is still lit in hardware. */
@@ -340,6 +531,10 @@ static void led_all_off(void) {
     led_reset_internal_state();
     g_led_ring_dirty = 0;
     if (!g_led_hw.detected) return;
+    if (g_led_hw.is_sn3236) {
+        sn3236_write_all_off();
+        return;
+    }
     int start = g_led_hw.is_zero_indexed ? 0 : 1;
     int end = start + g_led_hw.num_zones;
     char path[80];
@@ -612,6 +807,23 @@ static void check_led_request(void) {
 }
 
 static void write_zone_rgb_if_changed(int i, int z, int r, int g, int b) {
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    if (g_led_hw.is_sn3236) {
+        if (i >= 0 && i < 6) {
+            if (!g_led_rgb_cache_valid ||
+                g_led_last_rgb[i][0] != (uint8_t)r ||
+                g_led_last_rgb[i][1] != (uint8_t)g ||
+                g_led_last_rgb[i][2] != (uint8_t)b) {
+                g_led_last_rgb[i][0] = (uint8_t)r;
+                g_led_last_rgb[i][1] = (uint8_t)g;
+                g_led_last_rgb[i][2] = (uint8_t)b;
+                g_sn3236_frame_dirty = 1;
+            }
+        }
+        return;
+    }
     char path[80];
     if (!g_led_rgb_cache_valid || g_led_last_rgb[i][0] != (uint8_t)r) {
         build_led_path(path, sizeof(path), "red", z);
@@ -874,6 +1086,7 @@ static void led_visualizer_tick(int64_t now) {
             }
             g_last_led_tick_ms = now;
             if (led_fx_render(now)) {
+                sn3236_flush_if_dirty();
                 g_led_last_active = 1;
                 g_led_ring_dirty = 1;
                 g_led_rgb_cache_valid = 1;
@@ -910,8 +1123,8 @@ static void led_visualizer_tick(int64_t now) {
     uint32_t mid_energy = 0;
     uint32_t treble_energy = 0;
 
-    if (g_audio_shm_ptr) {
-        analyze_shm_bands(g_audio_shm_ptr, 7680, &bass_energy, &mid_energy, &treble_energy);
+    if (g_audio_shm_ptr && g_audio_shm_frames > 0) {
+        analyze_shm_bands(g_audio_shm_ptr, g_audio_shm_frames, &bass_energy, &mid_energy, &treble_energy);
     } else {
         uint32_t bar_pos = g_led_frame % 40;
         if (bar_pos == 0 || bar_pos == 10 || bar_pos == 20 || bar_pos == 30 || bar_pos == 26) {
@@ -993,6 +1206,7 @@ static void led_visualizer_tick(int64_t now) {
 
         write_zone_rgb_if_changed(i, z, r, g, b);
     }
+    sn3236_flush_if_dirty();
     g_led_rgb_cache_valid = 1;
 }
 

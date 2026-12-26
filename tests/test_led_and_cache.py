@@ -512,7 +512,7 @@ with tempfile.TemporaryDirectory() as td:
 
 struct led_hardware_info {{
     int probed; int detected; int num_zones; int is_zero_indexed;
-    char prefix[32]; int is_plum;
+    char prefix[32]; int is_plum; int is_sn3236; int i2c_fd_plus1;
 }};
 static struct led_hardware_info g_led_hw = {{0}};
 static int g_led_ring_dirty = 1;
@@ -523,7 +523,11 @@ static int g_prev_zone_val[24];
 static int g_band_floor[3], g_band_peak[3], g_band_init[3];
 static int g_shm_is_32bit = 0;
 static int g_led_rgb_cache_valid = 0;
+static int g_sn3236_needs_init = 1;
+static int g_sn3236_frame_dirty = 0;
 static int64_t g_last_led_tick_ms = 0;
+static int g_sn3236_off_calls = 0;
+static void sn3236_write_all_off(void) {{ g_sn3236_off_calls++; g_sn3236_needs_init = 1; g_sn3236_frame_dirty = 0; }}
 static void audio_shm_detach(void) {{}}
 static void audio_shm_ensure_attached(void) {{}}
 static int sys_close(int fd) {{ return fd; }}
@@ -564,9 +568,16 @@ int main(void) {{
 
     // A 1-indexed device that is not plum must stay untouched, as upstream has it.
     g_trig_writes = 0; g_trig[0] = 0;
-    g_led_hw.is_zero_indexed = 0; g_led_hw.is_plum = 0;
+    g_led_hw.is_zero_indexed = 0; g_led_hw.is_plum = 0; g_led_hw.is_sn3236 = 0;
     led_all_off();
     if (g_trig_writes != 0) {{ fprintf(stderr, "OTHER: wrote trigger [%s]", g_trig); return 24; }}
+
+    // Station Mini 1 (SN3236 I2C) clears via sn3236_write_all_off without touching sysfs triggers.
+    g_sn3236_off_calls = 0; g_trig_writes = 0;
+    g_led_hw.is_sn3236 = 1; g_led_hw.num_zones = 6;
+    led_all_off();
+    if (g_sn3236_off_calls != 1) {{ fprintf(stderr, "SN3236: expected off call, got %d", g_sn3236_off_calls); return 25; }}
+    if (g_trig_writes != 0) {{ fprintf(stderr, "SN3236: unexpected sysfs trigger write"); return 26; }}
     return 0;
 }}
 ''', encoding="utf-8")
@@ -663,6 +674,182 @@ int main(void) {{
     subprocess.check_call(["cc", "-O2", "-Wall", "-Wextra", str(mode_c), "-o", str(mode_bin)])
     rc = subprocess.run([str(mode_bin)]).returncode
     check(rc == 0, f"voice mode config, state override, and request polling checks passed (rc={rc})")
+
+# 8. SN3236 I2C backend (YNDX-0004 / Station Mini 1): init sequence, BGR + 1,6,5,4,3,2 mapping, latch, and off
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    sn_c = td_p / "sn3236_test.c"
+    sn_bin = td_p / "sn3236_test"
+    sn_helpers = slice_between(led_hdr_src, "static int file_contains_substr(", "static void led_probe(void) {")
+    probe_fn = slice_between(led_hdr_src, "static void led_probe(void) {", "static void led_reset_internal_state(void) {")
+    sn_c.write_text(f'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct led_hardware_info {{
+    int probed; int detected; int num_zones; int is_zero_indexed;
+    char prefix[32]; int is_plum; int is_sn3236; int i2c_fd_plus1;
+}};
+static struct led_hardware_info g_led_hw = {{0}};
+static uint8_t g_led_last_rgb[24][3] = {{{{0}}}};
+static int g_led_rgb_cache_valid = 0;
+static int g_sn3236_needs_init = 1;
+static int g_sn3236_frame_dirty = 0;
+
+static uint8_t g_writes[16][32];
+static long g_write_lens[16];
+static int g_write_count = 0;
+static int g_fb0_exists = 0;
+static int g_ledring_exists = 0;
+static int g_compat_mini1 = 0;
+static int g_i2c_ioctl_addr = -1;
+static int g_cur_file = 0;
+
+static void str_copy(char *dst, const char *src, unsigned long max) {{
+    unsigned long i = 0; for (; src[i] && i + 1 < max; i++) dst[i] = src[i]; dst[i] = 0;
+}}
+static void log_msg(const char *s) {{ (void)s; }}
+static int sys_open(const char *path, int flags, int mode) {{
+    (void)flags; (void)mode;
+    if (strcmp(path, "/dev/i2c-0") == 0) {{ g_cur_file = 1; return 7; }}
+    if (strcmp(path, "/dev/fb0") == 0) return g_fb0_exists ? 8 : -1;
+    if (strcmp(path, "/sys/bus/i2c/devices/1-001f/name") == 0) {{ g_cur_file = 2; return g_ledring_exists ? 9 : -1; }}
+    if (strcmp(path, "/proc/device-tree/compatible") == 0) {{ g_cur_file = 3; return g_compat_mini1 ? 10 : -1; }}
+    return -1;
+}}
+static int sys_close(int fd) {{ (void)fd; return 0; }}
+static int sys_ioctl(int fd, unsigned long req, void *arg) {{
+    if (fd != 7) return -1;
+    if (req == 0x0703) {{ g_i2c_ioctl_addr = (int)(unsigned long)arg; return 0; }}
+    return -1;
+}}
+static long sys_read(int fd, void *buf, unsigned long count) {{
+    (void)count;
+    if (fd == 9 && g_ledring_exists) {{
+        const char *s = "ledring\\n";
+        memcpy(buf, s, strlen(s));
+        return (long)strlen(s);
+    }}
+    if (fd == 10 && g_compat_mini1) {{
+        const char s[] = "yandex,yandexmini\\0amlogic,axg";
+        memcpy(buf, s, sizeof(s));
+        return (long)sizeof(s);
+    }}
+    return 0;
+}}
+static long sys_write(int fd, const void *buf, unsigned long count) {{
+    if (fd != 7 || g_write_count >= 16 || count > 32) return -1;
+    memcpy(g_writes[g_write_count], buf, count);
+    g_write_lens[g_write_count] = (long)count;
+    g_write_count++;
+    return (long)count;
+}}
+
+{sn_helpers}
+{probe_fn}
+
+int main(void) {{
+    // 1. Frame encoding: BGR within each triplet, zones ordered 1,6,5,4,3,2
+    memset(g_led_last_rgb, 0, sizeof(g_led_last_rgb));
+    for (int z = 0; z < 6; z++) {{
+        g_led_last_rgb[z][0] = (uint8_t)(10 + z); // R
+        g_led_last_rgb[z][1] = (uint8_t)(20 + z); // G
+        g_led_last_rgb[z][2] = (uint8_t)(30 + z); // B
+    }}
+    uint8_t frame[19];
+    sn3236_build_frame(frame, g_led_last_rgb);
+    if (frame[0] != 0x01) return 1;
+    const int expected_zone[6] = {{0, 5, 4, 3, 2, 1}};
+    for (int s = 0; s < 6; s++) {{
+        int ez = expected_zone[s];
+        if (frame[1 + s * 3 + 0] != (uint8_t)(30 + ez)) return 2; // B
+        if (frame[1 + s * 3 + 1] != (uint8_t)(20 + ez)) return 3; // G
+        if (frame[1 + s * 3 + 2] != (uint8_t)(10 + ez)) return 4; // R
+    }}
+
+    // 2. /dev/fb0 screen devices must NOT be probed as SN3236
+    memset(&g_led_hw, 0, sizeof(g_led_hw));
+    g_fb0_exists = 1; g_ledring_exists = 1; g_compat_mini1 = 1;
+    led_probe();
+    if (g_led_hw.detected != 0) return 5;
+
+    // 3. Station Mini 1 detected via 1-001f ledring + /dev/i2c-0 addr 0x3c
+    memset(&g_led_hw, 0, sizeof(g_led_hw));
+    g_fb0_exists = 0; g_ledring_exists = 1; g_compat_mini1 = 0; g_i2c_ioctl_addr = -1;
+    led_probe();
+    if (!g_led_hw.detected || !g_led_hw.is_sn3236 || g_led_hw.num_zones != 6 || g_i2c_ioctl_addr != 0x3c) return 6;
+
+    // 4. Flush sends init (0x00=0x01, 0x26..0x37=0x03, 0x4B=0x01), 19-byte frame, and 0x25=0xaa latch
+    g_write_count = 0; g_sn3236_frame_dirty = 1;
+    sn3236_flush_if_dirty();
+    if (g_write_count != 5) return 7;
+    if (g_write_lens[0] != 2 || g_writes[0][0] != 0x00 || g_writes[0][1] != 0x01) return 8;
+    if (g_write_lens[1] != 19 || g_writes[1][0] != 0x26 || g_writes[1][1] != 0x03 || g_writes[1][18] != 0x03) return 9;
+    if (g_write_lens[2] != 2 || g_writes[2][0] != 0x4B || g_writes[2][1] != 0x01) return 10;
+    if (g_write_lens[3] != 19 || memcmp(g_writes[3], frame, 19) != 0) return 11;
+    if (g_write_lens[4] != 2 || g_writes[4][0] != 0x25 || g_writes[4][1] != 0xaa) return 12;
+
+    // 5. All-off writes 18 zeros + latch and marks needs_init=1
+    g_write_count = 0;
+    sn3236_write_all_off();
+    if (g_write_count != 2 || g_sn3236_needs_init != 1) return 13;
+    if (g_write_lens[0] != 19 || g_writes[0][0] != 0x01) return 14;
+    for (int i = 1; i < 19; i++) if (g_writes[0][i] != 0) return 15;
+    if (g_write_lens[1] != 2 || g_writes[1][0] != 0x25 || g_writes[1][1] != 0xaa) return 16;
+
+    return 0;
+}}
+''', encoding="utf-8")
+    subprocess.check_call(["cc", "-O2", "-Wall", "-Wextra", str(sn_c), "-o", str(sn_bin)])
+    rc = subprocess.run([str(sn_bin)]).returncode
+    check(rc == 0, f"SN3236 I2C init, BGR/zone mapping, fb0 exclusion, and all-off checks passed (rc={rc})")
+
+# 9. Dynamic ALSA SHM size parser (read_shm_size_bytes)
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    shm_txt = td_p / "shm"
+    shm_txt.write_text(
+        "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n"
+        "      1024          0   666                 32768   100   101      2     0     0     0     0          0          0          0                 32768                     0\n"
+        "      1025          1   666                 32768   102   103      2     0     0     0     0          0          0          0                 32768                     0\n"
+        "      1025          2   666                 61440   104   105      2     0     0     0     0          0          0          0                 61440                     0\n"
+        "      1025          3   666                245760   106   107      2     0     0     0     0          0          0          0                245760                     0\n",
+        encoding="utf-8",
+    )
+    shm_fn = slice_between(led_hdr_src, "static unsigned long read_shm_size_bytes(", "static inline uint32_t isqrt(")
+    shm_c = td_p / "shm_test.c"
+    shm_bin = td_p / "shm_test"
+    shm_c.write_text(f'''
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static int sys_open(const char *path, int flags, int mode) {{
+    (void)path;
+    return open("{shm_txt}", flags, mode);
+}}
+static long sys_read(int fd, void *buf, unsigned long count) {{ return read(fd, buf, count); }}
+static int sys_close(int fd) {{ return close(fd); }}
+
+{shm_fn}
+
+int main(void) {{
+    if (read_shm_size_bytes(0x401, 1) != 32768UL) return 1;
+    if (read_shm_size_bytes(0x401, 2) != 61440UL) return 2;
+    if (read_shm_size_bytes(0x401, 3) != 245760UL) return 3;
+    if (read_shm_size_bytes(0x401, -1) != 32768UL) return 4;
+    if (read_shm_size_bytes(0x999, -1) != 0UL) return 5;
+    int frames_clamped = (int)(read_shm_size_bytes(0x401, 3) / 8UL);
+    if (frames_clamped > 7680) frames_clamped = 7680;
+    if (frames_clamped != 7680) return 6;
+    if ((int)(read_shm_size_bytes(0x401, 1) / 8UL) != 4096) return 7;
+    return 0;
+}}
+''', encoding="utf-8")
+    subprocess.check_call(["cc", "-O2", "-Wall", "-Wextra", str(shm_c), "-o", str(shm_bin)])
+    rc = subprocess.run([str(shm_bin)]).returncode
+    check(rc == 0, f"read_shm_size_bytes /proc/sysvipc/shm parsing checks passed (rc={rc})")
 
 if failures == 0:
     print("ALL LED & CACHE TESTS PASSED!", flush=True)

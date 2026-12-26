@@ -508,6 +508,205 @@ int main(void) {
             raise SystemExit(res.returncode)
 
 
+def run_dmix_fix_and_patch_tests():
+    # 1. Host tests for scripts/patch-libpulse-dmix.py
+    patcher = ROOT / "scripts" / "patch-libpulse-dmix.py"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = pathlib.Path(td)
+        fake = td_path / "libpulse.so.0"
+        offset = 0x6C38
+        orig = bytes.fromhex("a17a1e12")
+        patched = bytes.fromhex("01008052")
+        buf = bytearray(offset + 16)
+        buf[offset : offset + 4] = orig
+        fake.write_bytes(buf)
+        fake.chmod(0o755)
+
+        assert subprocess.run([sys.executable, str(patcher), "--check", str(fake)]).returncode == 1
+        assert subprocess.run([sys.executable, str(patcher), "--backup", str(fake)], check=True).returncode == 0
+        assert (td_path / "libpulse.so.0.orig").exists()
+        assert fake.stat().st_mode & 0o777 == 0o755
+        assert subprocess.run([sys.executable, str(patcher), "--check", str(fake)]).returncode == 0
+        # Idempotent re-run
+        assert subprocess.run([sys.executable, str(patcher), str(fake)], check=True).returncode == 0
+        # Revert
+        assert subprocess.run([sys.executable, str(patcher), "--revert", str(fake)], check=True).returncode == 0
+        assert fake.read_bytes()[offset : offset + 4] == orig
+        # Unexpected bytes refused
+        bad = td_path / "bad.so"
+        bad_buf = bytearray(offset + 16)
+        bad_buf[offset : offset + 4] = b"\xde\xad\xbe\xef"
+        bad.write_bytes(bad_buf)
+        assert subprocess.run([sys.executable, str(patcher), str(bad)], capture_output=True).returncode == 1
+
+    # Verify workspace lib64/libpulse.so.0 is patched when present
+    local_lp = ROOT / "lib64" / "libpulse.so.0"
+    if local_lp.exists():
+        res = subprocess.run([sys.executable, str(patcher), "--check", str(local_lp)], capture_output=True, text=True)
+        assert res.returncode == 0, f"lib64/libpulse.so.0 not patched: {res.stderr}"
+
+    # 2. Host LD_PRELOAD tests for SOLOIST_DMIX_FIX in libsoloist_duck.so
+    mock_alsa_c = r'''
+#include <stdint.h>
+typedef struct {
+    unsigned long stop_thr;
+    unsigned long sil_thr;
+    unsigned long sil_sz;
+    unsigned long start_thr;
+    int state;
+    int started;
+    int sw_calls;
+    int prepare_calls;
+} mock_pcm_t;
+
+typedef struct {
+    unsigned long boundary;
+    unsigned long stop_thr;
+    unsigned long sil_thr;
+    unsigned long sil_sz;
+    unsigned long start_thr;
+} mock_sw_t;
+
+int snd_pcm_hw_params_set_format(void *pcm, void *p, int f) { (void)pcm; (void)p; (void)f; return 0; }
+int snd_pcm_hw_params_set_channels(void *pcm, void *p, unsigned int c) { (void)pcm; (void)p; (void)c; return 0; }
+int snd_pcm_hw_params_set_rate(void *pcm, void *p, unsigned int r, int d) { (void)pcm; (void)p; (void)r; (void)d; return 0; }
+int snd_pcm_hw_params_set_rate_near(void *pcm, void *p, unsigned int *r, int *d) { (void)pcm; (void)p; (void)r; (void)d; return 0; }
+long snd_pcm_writei(void *pcm, const void *b, unsigned long n) { (void)pcm; (void)b; return (long)n; }
+
+int snd_pcm_sw_params_get_boundary(const void *params, unsigned long *val) {
+    *val = ((const mock_sw_t *)params)->boundary;
+    return 0;
+}
+int snd_pcm_sw_params_set_stop_threshold(void *pcm, void *params, unsigned long val) {
+    (void)pcm; ((mock_sw_t *)params)->stop_thr = val; return 0;
+}
+int snd_pcm_sw_params_set_silence_threshold(void *pcm, void *params, unsigned long val) {
+    (void)pcm; ((mock_sw_t *)params)->sil_thr = val; return 0;
+}
+int snd_pcm_sw_params_set_silence_size(void *pcm, void *params, unsigned long val) {
+    (void)pcm; ((mock_sw_t *)params)->sil_sz = val; return 0;
+}
+int snd_pcm_sw_params_set_start_threshold(void *pcm, void *params, unsigned long val) {
+    (void)pcm; ((mock_sw_t *)params)->start_thr = val; return 0;
+}
+int snd_pcm_sw_params(void *pcm, void *params) {
+    mock_pcm_t *m = (mock_pcm_t *)pcm;
+    mock_sw_t *s = (mock_sw_t *)params;
+    m->stop_thr = s->stop_thr;
+    m->sil_thr = s->sil_thr;
+    m->sil_sz = s->sil_sz;
+    m->start_thr = s->start_thr;
+    m->sw_calls++;
+    return 0;
+}
+int snd_pcm_prepare(void *pcm) {
+    mock_pcm_t *m = (mock_pcm_t *)pcm;
+    m->prepare_calls++;
+    m->state = 2; /* SND_PCM_STATE_PREPARED */
+    return 0;
+}
+int snd_pcm_state(void *pcm) { return ((mock_pcm_t *)pcm)->state; }
+int snd_pcm_start(void *pcm) {
+    mock_pcm_t *m = (mock_pcm_t *)pcm;
+    m->started++;
+    m->state = 3; /* SND_PCM_STATE_RUNNING */
+    return 0;
+}
+'''
+
+    driver_c = r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    unsigned long stop_thr;
+    unsigned long sil_thr;
+    unsigned long sil_sz;
+    unsigned long start_thr;
+    int state;
+    int started;
+    int sw_calls;
+    int prepare_calls;
+} mock_pcm_t;
+
+typedef struct {
+    unsigned long boundary;
+    unsigned long stop_thr;
+    unsigned long sil_thr;
+    unsigned long sil_sz;
+    unsigned long start_thr;
+} mock_sw_t;
+
+extern int snd_pcm_sw_params(void *pcm, void *params);
+extern int snd_pcm_prepare(void *pcm);
+
+int main(void) {
+    int expect_fix = (getenv("SOLOIST_DMIX_FIX") && strcmp(getenv("SOLOIST_DMIX_FIX"), "1") == 0);
+    mock_pcm_t pcm = {0};
+    mock_sw_t sw = { .boundary = 0x40000000UL, .stop_thr = 1024, .sil_thr = 99, .sil_sz = 123, .start_thr = 4096 };
+    if (snd_pcm_sw_params(&pcm, &sw) != 0) return 1;
+    if (snd_pcm_prepare(&pcm) != 0) return 2;
+    if (expect_fix) {
+        if (pcm.stop_thr != sw.boundary || pcm.sil_thr != 0 || pcm.sil_sz != sw.boundary || pcm.start_thr != 1) {
+            fprintf(stderr, "FAIL fix sw_params: stop=%lu sil_thr=%lu sil_sz=%lu start=%lu\n",
+                    pcm.stop_thr, pcm.sil_thr, pcm.sil_sz, pcm.start_thr);
+            return 3;
+        }
+        if (pcm.started != 1 || pcm.state != 3) {
+            fprintf(stderr, "FAIL fix prepare: started=%d state=%d\n", pcm.started, pcm.state);
+            return 4;
+        }
+    } else {
+        if (pcm.stop_thr != 1024 || pcm.sil_thr != 99 || pcm.sil_sz != 123 || pcm.start_thr != 4096) {
+            fprintf(stderr, "FAIL passthrough sw_params mutated: stop=%lu start=%lu\n", pcm.stop_thr, pcm.start_thr);
+            return 5;
+        }
+        if (pcm.started != 0 || pcm.state != 2) {
+            fprintf(stderr, "FAIL passthrough prepare started unexpectedly: started=%d state=%d\n", pcm.started, pcm.state);
+            return 6;
+        }
+    }
+    return 0;
+}
+'''
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = pathlib.Path(td)
+        mock_src = td_path / "mock_dmix.c"
+        mock_so = td_path / "libmock_dmix.so"
+        duck_so = td_path / "libsoloist_duck.so"
+        drv_src = td_path / "drv_dmix.c"
+        drv_bin = td_path / "drv_dmix"
+        mock_src.write_text(mock_alsa_c, encoding="utf-8")
+        drv_src.write_text(driver_c, encoding="utf-8")
+
+        subprocess.check_call(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", str(mock_src), "-o", str(mock_so)])
+        subprocess.check_call(
+            ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", f"-I{ROOT / 'src'}", str(DUCK_SRC), "-ldl", "-lpthread", "-o", str(duck_so)]
+        )
+        subprocess.check_call(
+            ["cc", "-O2", "-Wall", "-Wextra", str(drv_src), str(mock_so), f"-Wl,-rpath,{td}", "-o", str(drv_bin)]
+        )
+
+        # Disabled (default)
+        env_off = os.environ.copy()
+        env_off.pop("SOLOIST_DMIX_FIX", None)
+        env_off["LD_PRELOAD"] = str(duck_so)
+        res_off = subprocess.run([str(drv_bin)], env=env_off, capture_output=True, text=True)
+        assert res_off.returncode == 0, res_off.stderr
+
+        # Enabled
+        env_on = os.environ.copy()
+        env_on["SOLOIST_DMIX_FIX"] = "1"
+        env_on["LD_PRELOAD"] = str(duck_so)
+        res_on = subprocess.run([str(drv_bin)], env=env_on, capture_output=True, text=True)
+        assert res_on.returncode == 0, res_on.stderr
+
+    print("PASS: libpulse dmix patcher + SOLOIST_DMIX_FIX preload tests passed")
+
+
 if __name__ == "__main__":
     run_bridge_tts_and_parser_tests()
     run_duck_preload_tests()
+    run_dmix_fix_and_patch_tests()

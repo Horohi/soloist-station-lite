@@ -811,6 +811,74 @@ nohup /data/opt/soloist/bin/soloist \\
         print("PASS standalone start.sh migration handles v1.0.0, v1.3.0 continuation, plum extvol, and custom scripts")
 
 
+def test_cucumber_dmix_fix_config():
+    with tempfile.TemporaryDirectory(prefix="soloist-cucumber-") as d:
+        tmp = pathlib.Path(d)
+        cards = tmp / "cards"
+        cards.write_text(" 0 [AMLAUGESOUND   ]: AML-AUGESOUND\n")
+
+        # 1. scripts/soloist-service.sh
+        s_lines = (ROOT / "scripts/soloist-service.sh").read_text().splitlines()
+        s_start = next(i for i, line in enumerate(s_lines) if line.startswith("CARD_NAME="))
+        s_end = next(i for i, line in enumerate(s_lines[s_start:], s_start) if line.startswith("export APULSE_YIELD_PATH")) + 1
+        s_body = "\n".join(s_lines[s_start:s_end]).replace("/proc/asound/cards", str(cards))
+        res_cuc = subprocess.run(
+            ["sh", "-c", 'COMPAT="yandex,cucumber"\n' + s_body + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            capture_output=True, text=True, check=True,
+        )
+        assert res_cuc.stdout == "plug:default:/tmp/soloist.yield.disabled:1", res_cuc.stdout
+        res_ovr = subprocess.run(
+            ["sh", "-c", 'COMPAT="yandex,cucumber"\nSOLOIST_DMIX_FIX=0\nAPULSE_YIELD_PATH=/tmp/custom.yield\n' + s_body + '\nprintf "%s:%s" "$APULSE_YIELD_PATH" "$SOLOIST_DMIX_FIX"'],
+            capture_output=True, text=True, check=True,
+        )
+        assert res_ovr.stdout == "/tmp/custom.yield:0", res_ovr.stdout
+
+        # 2. install.sh generated start.sh
+        i_lines = (ROOT / "install.sh").read_text().splitlines()
+        i_start = next(i for i, line in enumerate(i_lines) if line.startswith("CARD_NAME="))
+        i_end = next(i for i, line in enumerate(i_lines[i_start:], i_start) if line.startswith("export APULSE_YIELD_PATH")) + 1
+        i_raw = "\n".join(i_lines[i_start:i_end])
+        i_frag = subprocess.run(
+            ["sh", "-c", 'DT_COMPAT="yandex,cucumber"\ncat <<GENERATED\n' + i_raw + "\nGENERATED\n"],
+            capture_output=True, text=True, check=True,
+        ).stdout.replace("/proc/asound/cards", str(cards))
+        res_inst = subprocess.run(
+            ["sh", "-c", i_frag + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            capture_output=True, text=True, check=True,
+        )
+        assert res_inst.stdout == "plug:default:/tmp/soloist.yield.disabled:1", res_inst.stdout
+
+        # 3. scripts/migrate-standalone-start.sh
+        helper = ROOT / "scripts/migrate-standalone-start.sh"
+        app = tmp / "app"
+        app.mkdir()
+        start = app / "start.sh"
+        env_cuc = {"PATH": "/bin:/usr/bin", "SOLOIST_DT_COMPAT": "yandex,cucumber"}
+        legacy_cuc = (
+            '#!/bin/sh\n'
+            'export APULSE_PLAYBACK_DEVICE="plug:default"\n'
+            'export APULSE_DIAG=0\n'
+            'export APULSE_EXTERNAL_VOLUME=1\n'
+            'export APULSE_YIELD_PATH=/tmp/soloist.yield\n'
+            'export ALSA_PLUGIN_DIR=/data/opt/soloist/lib64/alsa-lib\n'
+            'DUCK_PRELOAD=""\n'
+            '[ -f "/data/opt/soloist/lib64/libsoloist_duck.so" ] && DUCK_PRELOAD="/data/opt/soloist/lib64/libsoloist_duck.so"\n'
+            'LD_LIBRARY_PATH="/data/opt/soloist/lib64" \\\n'
+            'LD_PRELOAD="$DUCK_PRELOAD" \\\n'
+            'nohup /data/opt/soloist/bin/soloist -n "Midi" > /tmp/soloist.log 2>&1 &\n'
+        )
+        start.write_text(legacy_cuc)
+        subprocess.run(["sh", str(helper), str(app)], env=env_cuc, check=True)
+        subprocess.run(["sh", "-n", str(start)], check=True)
+        mcuc = start.read_text()
+        assert "export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled" in mcuc, mcuc
+        assert "export SOLOIST_DMIX_FIX=1" in mcuc, mcuc
+        # Idempotent re-run
+        subprocess.run(["sh", str(helper), str(app)], env=env_cuc, check=True)
+        assert start.read_text() == mcuc
+    print("PASS cucumber enables SOLOIST_DMIX_FIX=1 and disables yield path across service, install, and migration")
+
+
 def test_doctor_report():
     with tempfile.TemporaryDirectory(prefix="soloist-doctor-") as temporary:
         root = pathlib.Path(temporary)
@@ -1198,6 +1266,7 @@ if __name__ == "__main__":
     test_alsa_card_name()
     test_plum_external_volume()
     test_standalone_start_migration()
+    test_cucumber_dmix_fix_config()
     test_doctor_report()
     test_cli_voice_mode()
     test_max_refusal_yam_watchdog_and_health()
