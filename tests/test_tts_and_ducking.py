@@ -646,6 +646,7 @@ int main(void) {
     mock_pcm_t pcm = {0};
     mock_sw_t sw = { .boundary = 0x40000000UL, .stop_thr = 1024, .sil_thr = 99, .sil_sz = 123, .start_thr = 4096 };
     if (snd_pcm_sw_params(&pcm, &sw) != 0) return 1;
+    pcm.state = 2; /* SND_PCM_STATE_PREPARED: snd_pcm_hw_params already prepared it */
     if (snd_pcm_prepare(&pcm) != 0) return 2;
     if (expect_fix) {
         if (pcm.stop_thr != sw.boundary || pcm.sil_thr != 0 || pcm.sil_sz != sw.boundary || pcm.start_thr != 1) {
@@ -666,6 +667,15 @@ int main(void) {
             fprintf(stderr, "FAIL passthrough prepare started unexpectedly: started=%d state=%d\n", pcm.started, pcm.state);
             return 6;
         }
+    }
+    /* dmix initializes its hw slave with snd_pcm_hw_params -> snd_pcm_prepare from SETUP:
+       auto-starting that slave makes dmix's own snd_pcm_start fail with -EBADFD. */
+    mock_pcm_t slave = {0};
+    slave.state = 1; /* SND_PCM_STATE_SETUP */
+    if (snd_pcm_prepare(&slave) != 0) return 7;
+    if (slave.started != 0 || slave.state != 2) {
+        fprintf(stderr, "FAIL dmix slave prepare auto-started: started=%d state=%d\n", slave.started, slave.state);
+        return 8;
     }
     return 0;
 }

@@ -392,8 +392,11 @@ int snd_pcm_prepare(void *pcm) {
     pthread_mutex_unlock(&g_lock);
 
     if (!orig_prepare) return -1;
+    int state_before = (orig_state && dmix_fix) ? orig_state(pcm) : -1;
     int rc = orig_prepare(pcm);
-    if (dmix_fix && rc == 0 && orig_start && orig_state && orig_state(pcm) == 2 /* SND_PCM_STATE_PREPARED */) {
+    if (dmix_fix && rc == 0 && orig_start && orig_state &&
+        state_before == 2 /* SND_PCM_STATE_PREPARED */ &&
+        orig_state(pcm) == 2 /* SND_PCM_STATE_PREPARED */) {
         (void)orig_start(pcm);
     }
     return rc;
