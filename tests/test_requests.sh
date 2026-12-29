@@ -601,6 +601,21 @@ label='enqueue searches with --queue and dispatches add-to-queue without activat
 check sh -c 'grep -q "add-to-queue spotify:track:TEST123" "$TEST/controls" && ! grep -q " activate" "$TEST/controls" && [ "$(cat "$TEST/app/data/requests/led_fx" 2>/dev/null || true)" = "play" ]'
 
 reset
+echo catalog > "$TEST/mode"
+echo '{"tracks":{"items":[{"name":"Other","artists":[{"name":"Unrelated"}],"uri":"spotify:track:OTHER"},{"name":"One","artists":[{"name":"Example Artist"}],"uri":"spotify:track:FIRST"},{"name":"Two","artists":[{"name":"Example Artist"}],"uri":"spotify:track:SECOND"}]}}' > "$TEST/catalog.json"
+control enqueue 'example artist'
+label='artist-only enqueue selects first exact credited artist and confirms'
+check sh -c 'grep -q "add-to-queue spotify:track:FIRST" "$TEST/controls" && [ "$(cat "$TEST/app/data/requests/tts")" = queued ]'
+echo '{"tracks":{"items":[{"name":"Example Artist","artists":[{"name":"Other"}],"uri":"spotify:track:WRONG"},{"name":"One","artists":[{"name":"Example Artist"}],"uri":"spotify:track:RIGHT"}]}}' > "$TEST/catalog.json"
+control enqueue 'артиста example artist'
+label='explicit artist enqueue ignores a namesake track by another artist'
+check sh -c 'grep -q "add-to-queue spotify:track:RIGHT" "$TEST/controls" && ! grep -q "add-to-queue spotify:track:WRONG" "$TEST/controls"'
+echo '{"tracks":{"items":[]}}' > "$TEST/catalog.json"
+control enqueue 'missing artist' || true
+label='unmatched enqueue gives spoken feedback'
+check sh -c '[ "$(cat "$TEST/app/data/requests/tts")" = queuenomatch ]'
+
+reset
 control seek 0
 label='seek 0 dispatches seek 0 cleanly'; check grep -q " seek 0" "$TEST/controls"
 label='non-numeric seek is rejected with exit 2'; check sh -c 'rc=0; sh "$TEST/app/scripts/control.sh" seek bad || rc=$?; [ "$rc" -eq 2 ]'

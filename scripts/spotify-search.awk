@@ -577,6 +577,16 @@ function score_track(item, raw_title, track_idx,
     return allow_generic ? 1 : 0
 }
 
+# Spotify ranks tracks in the response. For an artist-only queue request,
+# retain the first eligible track credited to exactly that artist.
+function credited_to_query(item,    artists, a) {
+    artists = member(item, "artists")
+    if (!is_array(artists) || query == "") return 0
+    for (a = artists + 1; a < after[artists]; a = after[a])
+        if (normalize(field(a, "name")) == query) return 1
+    return 0
+}
+
 function select_item(root, item_type,    items, i, idx, uri, raw_name, score, base, corr, best_score, best_base, best_corr, best) {
     sel_best_score = 0
     sel_best_base = 0
@@ -602,7 +612,13 @@ function select_item(root, item_type,    items, i, idx, uri, raw_name, score, ba
         }
         corr = 0
         if (item_type == "track") {
-            score = score_track(i, raw_name, idx)
+            if (queue_artist == "required") {
+                if (!credited_to_query(i)) continue
+                score = 1
+            } else {
+                score = score_track(i, raw_name, idx)
+                if (!score && queue_artist == "fallback" && credited_to_query(i)) score = 1
+            }
             base = score
         } else {
             base = score_against(raw_name, query, q_comp, q_phon, q_pcomp, q_pwords, q_pcount)

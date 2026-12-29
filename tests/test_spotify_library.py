@@ -51,9 +51,15 @@ esac
 ''')
     executable(app / "bin/curl", r'''#!/bin/sh
 method=GET
+empty_body_header=0
 [ -z "${TEST_CURL_ARGS:-}" ] || printf '%s\n' "$*" >> "$TEST_CURL_ARGS"
 while [ "$#" -gt 0 ]; do
-    case "$1" in -o) shift; dst=$1;; -X) shift; method=$1;; https:*) url=$1;; esac
+    case "$1" in
+        -H) shift; [ "$1" != "Content-Length: 0" ] || empty_body_header=1;;
+        -o) shift; dst=$1;;
+        -X) shift; method=$1;;
+        https:*) url=$1;;
+    esac
     shift
 done
 case "$url" in
@@ -77,6 +83,7 @@ case "$url" in
         if [ -f "$TEST_SAVED" ]; then printf '[true]'; else printf '[false]'; fi > "$dst"
         printf 200;;
     */library?uris=*)
+        if [ "$empty_body_header" != 1 ]; then : > "$dst"; printf 411; exit 0; fi
         echo "$method" >> "$TEST_CALLS"
         case "$method" in PUT) touch "$TEST_SAVED";; DELETE) rm -f "$TEST_SAVED";; esac
         : > "$dst"

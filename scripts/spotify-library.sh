@@ -357,7 +357,7 @@ modify_library_track() {
     fi
 
     request_current || return 0
-    if ! api_request -X "$_method" "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A$_track_id"; then
+    if ! api_request -X "$_method" -H "Content-Length: 0" "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3A$_track_id"; then
         signal_tts "$(api_error_tts_code "$HTTP_STATUS" net)"
         return 1
     fi

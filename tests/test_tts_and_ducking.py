@@ -80,6 +80,7 @@ static long sys_read(int fd, void *b, unsigned long c) {{ return read(fd, b, c);
 static void sys_close(int fd) {{ if (fd >= 0) close(fd); }}
 static int sys_unlink(const char *p) {{ return (p && p[0]) ? unlink(p) : 0; }}
 static int mock_shm_result = -2;
+static int g_mini1_shared_dmix;
 static int sys_shmget(int key, unsigned long size, int shmflg) {{ (void)key; (void)size; (void)shmflg; return mock_shm_result; }}
 
 static int cancel_calls = 0;
@@ -195,9 +196,13 @@ int main(void) {{
     mock_shm_result = 42;
     written_len = 0;
     CHECK(send_alice_tts(1, "test") == -1 && written_len == 0, "busy SHM blocks vocalization after timeout");
+    g_mini1_shared_dmix = 1;
+    CHECK(send_alice_tts(1, "test") == 0 && written_len > 0, "Mini 1 can speak through resident dmix");
+    written_len = 0;
     mock_shm_result = -13;
     CHECK(send_alice_tts(1, "test") == -1 && written_len == 0, "SHM permission error does not count as released");
     mock_shm_result = -2;
+    g_mini1_shared_dmix = 0;
 
     // 5b. SharedMessage 252/253=210 framing for newer/alternate Quasar daemons (e.g. YNDX-0004)
     quasar_uses_f252 = 1;

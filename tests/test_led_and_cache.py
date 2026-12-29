@@ -512,7 +512,7 @@ with tempfile.TemporaryDirectory() as td:
 
 struct led_hardware_info {{
     int probed; int detected; int num_zones; int is_zero_indexed;
-    char prefix[32]; int is_plum; int is_sn3236; int i2c_fd_plus1;
+    char prefix[32]; int is_plum; int is_mini1; int is_sn3236; int i2c_fd_plus1;
 }};
 static struct led_hardware_info g_led_hw = {{0}};
 static int g_led_ring_dirty = 1;
@@ -689,7 +689,7 @@ with tempfile.TemporaryDirectory() as td:
 
 struct led_hardware_info {{
     int probed; int detected; int num_zones; int is_zero_indexed;
-    char prefix[32]; int is_plum; int is_sn3236; int i2c_fd_plus1;
+    char prefix[32]; int is_plum; int is_mini1; int is_sn3236; int i2c_fd_plus1;
 }};
 static struct led_hardware_info g_led_hw = {{0}};
 static uint8_t g_led_last_rgb[24][3] = {{{{0}}}};
@@ -704,6 +704,7 @@ static int g_fb0_exists = 0;
 static int g_ledring_exists = 0;
 static int g_compat_mini1 = 0;
 static int g_i2c_ioctl_addr = -1;
+static int g_i2c_available = 1;
 static int g_cur_file = 0;
 
 static void str_copy(char *dst, const char *src, unsigned long max) {{
@@ -712,7 +713,7 @@ static void str_copy(char *dst, const char *src, unsigned long max) {{
 static void log_msg(const char *s) {{ (void)s; }}
 static int sys_open(const char *path, int flags, int mode) {{
     (void)flags; (void)mode;
-    if (strcmp(path, "/dev/i2c-0") == 0) {{ g_cur_file = 1; return 7; }}
+    if (strcmp(path, "/dev/i2c-0") == 0) {{ g_cur_file = 1; return g_i2c_available ? 7 : -1; }}
     if (strcmp(path, "/dev/fb0") == 0) return g_fb0_exists ? 8 : -1;
     if (strcmp(path, "/sys/bus/i2c/devices/1-001f/name") == 0) {{ g_cur_file = 2; return g_ledring_exists ? 9 : -1; }}
     if (strcmp(path, "/proc/device-tree/compatible") == 0) {{ g_cur_file = 3; return g_compat_mini1 ? 10 : -1; }}
@@ -773,6 +774,12 @@ int main(void) {{
     g_fb0_exists = 1; g_ledring_exists = 1; g_compat_mini1 = 1;
     led_probe();
     if (g_led_hw.detected != 0) return 5;
+
+    memset(&g_led_hw, 0, sizeof(g_led_hw));
+    g_fb0_exists = 0; g_i2c_available = 0;
+    led_probe();
+    if (!g_led_hw.is_mini1 || g_led_hw.detected) return 20;
+    g_i2c_available = 1;
 
     // 3. Station Mini 1 detected via 1-001f ledring + /dev/i2c-0 addr 0x3c
     memset(&g_led_hw, 0, sizeof(g_led_hw));
