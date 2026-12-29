@@ -254,7 +254,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh soloist-stall-watch.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -556,6 +556,10 @@ fi
 # Activation & RAM cache guard
 /bin/sh /data/opt/soloist/scripts/soloist-ram-guard.sh /data/opt/soloist &
 echo \$! > /data/opt/soloist/data/ram_guard.pid
+
+# Mid-track audio-stall watchdog (issue #47): skips a track whose soloist.log
+# position freezes mid-play (dead stream after a network blip).
+/bin/sh /data/opt/soloist/scripts/soloist-stall-watch.sh &
 START_EOF
 chmod 700 "$INSTALL_DIR/start.sh"   # contains the Soloist API key
 
