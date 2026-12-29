@@ -433,6 +433,14 @@ set -e
 export PATH="/bin:/usr/bin:/sbin:/usr/sbin:\$PATH"
 unset LD_LIBRARY_PATH LD_PRELOAD
 
+# Pin cwd to the install dir: soloist-bridge enables relative paths when it
+# starts from a directory that contains bin/soloist (the installer's temp
+# setup dir). That dir is deleted after install, cwd stays stale, and every
+# relative command (auto-next, clean-cache) then fails with
+# "can't open './scripts/control.sh'" — the bridge can no longer advance
+# tracks at song end (issue #47).
+cd /data/opt/soloist
+
 mkdir -p /data/opt/soloist/data /tmp/soloist_cache/cache /tmp/soloist_cache/Storage /data/opt/soloist/data/cache /data/opt/soloist/scripts
 if [ ! -L /data/opt/soloist/data/cache/Storage ]; then
     rm -rf /data/opt/soloist/data/cache/Storage 2>/dev/null || true
