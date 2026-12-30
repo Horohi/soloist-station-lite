@@ -254,7 +254,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh soloist-mixer.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -514,12 +514,7 @@ export MALLOC_TRIM_THRESHOLD_=131072
 export MALLOC_MMAP_THRESHOLD_=131072
 
 # Sync initial Soloist volume with current speaker/Alice ALSA Master level
-INIT_VOL=\$(amixer get Master 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", \$2); print \$2; exit }' || true)
-if [ -z "\$INIT_VOL" ]; then
-    INIT_VOL=\$(amixer get 'Master Playback Volume' 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", \$2); print \$2; exit }' || true)
-fi
-case "\$INIT_VOL" in ''|*[!0-9]*) INIT_VOL=20 ;; esac
-[ "\$INIT_VOL" -le 100 ] || INIT_VOL=100
+INIT_VOL=\$(/bin/sh /data/opt/soloist/scripts/soloist-mixer.sh initial 2>/dev/null || echo 20)
 
 API_KEY="$API_KEY"
 

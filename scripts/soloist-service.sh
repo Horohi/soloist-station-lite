@@ -146,12 +146,7 @@ export MALLOC_TRIM_THRESHOLD_=131072
 export MALLOC_MMAP_THRESHOLD_=131072
 
 # Sync initial Soloist volume with current speaker/Alice ALSA Master level
-INIT_VOL=$(amixer get Master 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", $2); print $2; exit }' || true)
-if [ -z "$INIT_VOL" ]; then
-    INIT_VOL=$(amixer get 'Master Playback Volume' 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", $2); print $2; exit }' || true)
-fi
-case "$INIT_VOL" in ''|*[!0-9]*) INIT_VOL=20 ;; esac
-[ "$INIT_VOL" -le 100 ] || INIT_VOL=100
+INIT_VOL=$(/bin/sh "$PKG_DIR/scripts/soloist-mixer.sh" initial 2>/dev/null || echo 20)
 
 export LD_LIBRARY_PATH="$PKG_DIR/lib64"
 DUCK_LIB=""
