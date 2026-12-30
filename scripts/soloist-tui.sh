@@ -906,7 +906,7 @@ json_string() {
 find_working_sni_ip() {
     [ -f "$BASE_DIR/scripts/spotify-network.sh" ] || return 1
     _cands=$(sed -n 's/^CANDIDATES="\${SOLOIST_NET_CANDIDATES:-\([^}]*\)}"$/\1/p' "$BASE_DIR/scripts/spotify-network.sh" 2>/dev/null | head -n 1)
-    [ -n "$_cands" ] || _cands="5.175.161.40"
+    [ -n "$_cands" ] || _cands="87.121.47.34 31.31.207.68"
     for _ip in $_cands; do
         if valid_ip "$_ip" && SOLOIST_NET_BASE="$BASE_DIR" sh "$BASE_DIR/scripts/spotify-network.sh" probe "$_ip" >/dev/null 2>&1; then
             printf '%s\n' "$_ip"
