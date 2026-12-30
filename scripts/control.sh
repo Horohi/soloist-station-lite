@@ -72,10 +72,20 @@ elif [ "$1" = clean-cache-full ]; then
     exit 0
 elif [ "$1" = volume ]; then
     vol="${2:-50}"
-    amixer set Master "${vol}%" >/dev/null 2>&1 || \
-    amixer set 'Master Playback Volume' "${vol}%" >/dev/null 2>&1 || \
-    amixer sset Master "${vol}%" >/dev/null 2>&1 || true
-    exit 0
+    set_volume() {
+        "$1" set Master "${vol}%" || \
+        "$1" set 'Master Playback Volume' "${vol}%" || \
+        "$1" sset Master "${vol}%"
+    }
+    if command -v amixer >/dev/null 2>&1 && set_volume amixer >/dev/null 2>&1; then
+        exit 0
+    fi
+    # Mini 1: the bridge's minimal PATH omits the firmware mixer and its ALSA library.
+    if [ -x /system/workdir/bin/amixer ]; then
+        LD_LIBRARY_PATH=/system/vendor/quasar/libs set_volume /system/workdir/bin/amixer >/dev/null 2>&1 && exit 0
+    fi
+    echo "[control] Cannot set Master volume with amixer" >&2
+    exit 1
 elif [ "$1" = what-is-playing ]; then
     (request_exec_soloist ctl -w 127.0.0.1:9090 now 2>/dev/null) || echo "Nothing is playing"
     exit 0
