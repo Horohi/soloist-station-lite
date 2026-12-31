@@ -446,9 +446,9 @@ cmd_doctor() {
     printf 'ALSA cards: %s\n' "${cards:-unavailable}"
     master=$({
         if command -v timeout >/dev/null 2>&1; then
-            timeout 3 amixer get Master
-        elif command -v amixer >/dev/null 2>&1; then
-            amixer get Master
+            timeout 3 /bin/sh "$INSTALL_DIR/scripts/soloist-mixer.sh" get
+        else
+            /bin/sh "$INSTALL_DIR/scripts/soloist-mixer.sh" get
         fi
     } 2>/dev/null | LC_ALL=C awk '
         /Playback [0-9]+ \[/ {for (i=1; i<=NF; i++) if ($i ~ /^\[[0-9]+%\]$/) printf "%s ", $i}
