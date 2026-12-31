@@ -27,6 +27,7 @@ part_init = SOURCE[
 
 C_PREFIX = r"""
 #define _POSIX_C_SOURCE 200809L
+#define SOLOIST_HOST_TEST 1
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -822,19 +823,46 @@ def test_cucumber_dmix_fix_config():
         s_start = next(i for i, line in enumerate(s_lines) if line.startswith("CARD_NAME="))
         s_end = next(i for i, line in enumerate(s_lines[s_start:], s_start) if line.startswith("export APULSE_YIELD_PATH")) + 1
         s_body = "\n".join(s_lines[s_start:s_end]).replace("/proc/asound/cards", str(cards))
+        no_asound = tmp / "no-libasound"
+        no_shm = tmp / "no-shm"
         res_cuc = subprocess.run(
             ["sh", "-c", 'COMPAT="yandex,cucumber"\n' + s_body + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(no_asound), "SOLOIST_SHM_PATH": str(no_shm)},
             capture_output=True, text=True, check=True,
         )
         assert res_cuc.stdout == "plug:default:/tmp/soloist.yield.disabled:1", res_cuc.stdout
+
+        # Issue #52: 496-byte firmware dmix magic (0xa15ad4f0) or live 496-byte SHM keeps yield enabled on cucumber
+        asound_496 = tmp / "libasound-496.so"
+        asound_496.write_bytes(b"\x00\x01\xf0\xd4\x5a\xa1\x02")
+        res_496 = subprocess.run(
+            ["sh", "-c", 'COMPAT="yandex,cucumber"\n' + s_body + '\nprintf "%s:%s" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(asound_496), "SOLOIST_SHM_PATH": str(no_shm)},
+            capture_output=True, text=True, check=True,
+        )
+        assert res_496.stdout == "/tmp/soloist.yield:1", res_496.stdout
+
+        shm_496 = tmp / "shm-496"
+        shm_496.write_text("key shmid perms size\n1024 0 666 496\n")
+        res_shm = subprocess.run(
+            ["sh", "-c", 'COMPAT="yandex,cucumber"\n' + s_body + '\nprintf "%s:%s" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(no_asound), "SOLOIST_SHM_PATH": str(shm_496)},
+            capture_output=True, text=True, check=True,
+        )
+        assert res_shm.stdout == "/tmp/soloist.yield:1", res_shm.stdout
+
         res_ovr = subprocess.run(
             ["sh", "-c", 'COMPAT="yandex,cucumber"\nSOLOIST_DMIX_FIX=0\nAPULSE_YIELD_PATH=/tmp/custom.yield\n' + s_body + '\nprintf "%s:%s" "$APULSE_YIELD_PATH" "$SOLOIST_DMIX_FIX"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(no_asound), "SOLOIST_SHM_PATH": str(no_shm)},
             capture_output=True, text=True, check=True,
         )
         assert res_ovr.stdout == "/tmp/custom.yield:0", res_ovr.stdout
 
-        # 2. install.sh generated start.sh
-        i_lines = (ROOT / "install.sh").read_text().splitlines()
+        # 2. install.sh generated start.sh (including cd /data/opt/soloist and yam.yaml soloist-mixer.sh)
+        inst_text = (ROOT / "install.sh").read_text()
+        assert "\ncd /data/opt/soloist\n" in inst_text, "install.sh start.sh template must pin cwd"
+        assert "soloist-mixer.sh" in (ROOT / "yam.yaml").read_text(), "yam.yaml must package soloist-mixer.sh"
+        i_lines = inst_text.splitlines()
         i_start = next(i for i, line in enumerate(i_lines) if line.startswith("CARD_NAME="))
         i_end = next(i for i, line in enumerate(i_lines[i_start:], i_start) if line.startswith("export APULSE_YIELD_PATH")) + 1
         i_raw = "\n".join(i_lines[i_start:i_end])
@@ -844,9 +872,16 @@ def test_cucumber_dmix_fix_config():
         ).stdout.replace("/proc/asound/cards", str(cards))
         res_inst = subprocess.run(
             ["sh", "-c", i_frag + '\nprintf "%s:%s:%s" "$APULSE_PLAYBACK_DEVICE" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(no_asound), "SOLOIST_SHM_PATH": str(no_shm)},
             capture_output=True, text=True, check=True,
         )
         assert res_inst.stdout == "plug:default:/tmp/soloist.yield.disabled:1", res_inst.stdout
+        res_inst_496 = subprocess.run(
+            ["sh", "-c", i_frag + '\nprintf "%s:%s" "$APULSE_YIELD_PATH" "${SOLOIST_DMIX_FIX:-}"'],
+            env={**os.environ, "SOLOIST_LIBASOUND_PATH": str(asound_496), "SOLOIST_SHM_PATH": str(no_shm)},
+            capture_output=True, text=True, check=True,
+        )
+        assert res_inst_496.stdout == "/tmp/soloist.yield:1", res_inst_496.stdout
 
         # 3. scripts/migrate-standalone-start.sh
         helper = ROOT / "scripts/migrate-standalone-start.sh"

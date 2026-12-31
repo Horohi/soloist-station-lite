@@ -526,6 +526,33 @@ static int is_explicit_search(const char *lower) {
     if (str_has_word_prefix(lower, "выключи") || str_has_word_prefix(lower, "отключи")) {
         return 0;
     }
+    // Exclude explicit transport controls ("поставь на паузу", "включи следующий трек",
+    // "поставь следующую песню", "включи предыдущий") so they reach PAUSE/NEXT/PREV
+    // instead of searching Spotify for "на паузу" / "следующий трек".
+    {
+        const char *tp = skip_voice_fillers(lower);
+        const char *after = after_voice_word(tp, "поставь");
+        if (after && (after_voice_word(after, "на паузу") || after_voice_word(after, "паузу") ||
+                      str_equal(after, "на паузу") || str_equal(after, "паузу"))) {
+            return 0;
+        }
+        if (!after) after = after_voice_word(tp, "включи");
+        if (after &&
+            (str_has_word_prefix(after, "следующ") || str_has_word_prefix(after, "предыдущ") ||
+             str_has_word(after, "прошлый") || str_has_word(after, "прошлая") || str_has_word(after, "прошлую")) &&
+            !after_voice_word(after, "песню") && !after_voice_word(after, "трек") &&
+            !after_voice_word(after, "группу") && !after_voice_word(after, "альбом") &&
+            !after_voice_word(after, "плейлист")) {
+            // Only when it is a short transport command, not a long track title like "включи следующий день в париже"
+            unsigned long wc = 0;
+            int in_w = 0;
+            for (const char *q = after; *q; q++) {
+                if (*q == ' ' || *q == '\t' || *q == ',' || *q == '.' || *q == '!' || *q == '?') in_w = 0;
+                else if (!in_w) { wc++; in_w = 1; }
+            }
+            if (wc <= 2) return 0;
+        }
+    }
     int has_verb = str_has_word_prefix(lower, "включи") || str_has_word_prefix(lower, "поставь") ||
                    str_has_word_prefix(lower, "сыграй") || str_has_word_prefix(lower, "запусти") ||
                    str_has_word_prefix(lower, "найди") || str_has_word_prefix(lower, "вруби") ||
@@ -848,6 +875,174 @@ static int is_restart_track_request(const char *lower) {
     for (unsigned long i = 0; i < sizeof(phrases) / sizeof(phrases[0]); i++) {
         if (str_equal(norm, phrases[i])) return 1;
     }
+    return 0;
+}
+
+static unsigned long normalize_voice_command(const char *lower, char *out, unsigned long max) {
+    if (!out || max == 0) return 0;
+    out[0] = 0;
+    if (!lower) return 0;
+    const char *p = skip_voice_fillers(lower);
+    unsigned long di = 0;
+    int in_space = 1;
+    while (*p && di + 1 < max) {
+        char c = *p++;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == ',' || c == '.' || c == '!' || c == '?' || c == ':') {
+            if (!in_space) {
+                out[di++] = ' ';
+                in_space = 1;
+            }
+        } else {
+            out[di++] = c;
+            in_space = 0;
+        }
+    }
+    while (di > 0 && out[di - 1] == ' ') di--;
+    out[di] = 0;
+
+    unsigned long words = 0;
+    int in_word = 0;
+    for (unsigned long i = 0; i < di; i++) {
+        if (out[i] == ' ') {
+            in_word = 0;
+        } else if (!in_word) {
+            words++;
+            in_word = 1;
+        }
+    }
+    return words;
+}
+
+static int has_playback_media_noun(const char *s) {
+    return str_has_word_prefix(s, "трек") ||
+           str_has_word_prefix(s, "песн") ||
+           str_has_word_prefix(s, "музык") ||
+           str_has_word_prefix(s, "композиц") ||
+           str_has_word_prefix(s, "спотифай") ||
+           str_has_word(s, "spotify");
+}
+
+static int looks_like_alice_question(const char *s) {
+    static const char *const qwords[] = {
+        "как", "почему", "зачем", "когда", "сколько", "кто", "где",
+        "что", "куда", "откуда", "какой", "какая", "какие", "какую", "ли"
+    };
+    for (unsigned long i = 0; i < sizeof(qwords) / sizeof(qwords[0]); i++) {
+        if (str_has_word(s, qwords[i])) return 1;
+    }
+    return 0;
+}
+
+static int is_short_or_polite(const char *norm, unsigned long wc) {
+    if (wc == 1) return 1;
+    if (wc == 2 && (str_has_word(norm, "пожалуйста") || str_has_word(norm, "давай"))) return 1;
+    return 0;
+}
+
+static int is_pause_command(const char *lower) {
+    char norm[256];
+    unsigned long wc = normalize_voice_command(lower, norm, sizeof(norm));
+    if (wc == 0 || looks_like_alice_question(norm)) return 0;
+
+    if (wc <= 5) {
+        static const char *const phrases[] = {
+            "выключи музыку", "отключи музыку", "останови музыку",
+            "выключи спотифай", "отключи спотифай", "останови спотифай",
+            "останови трек", "останови песню",
+            "поставь на пауз", "поставь пауз", "на паузу", "музыку на паузу",
+            "стоп музыка", "стоп музыку", "хватит музыки", "хватит петь", "хватит играть"
+        };
+        if (contains_any_phrase(norm, phrases, sizeof(phrases) / sizeof(phrases[0]))) return 1;
+    }
+    if (is_short_or_polite(norm, wc)) {
+        if (str_has_word_prefix(norm, "пауз") ||
+            str_has_word(norm, "стоп") ||
+            str_has_word(norm, "хватит") ||
+            str_has_word(norm, "замолчи") ||
+            str_has_word(norm, "останови") ||
+            str_has_word(norm, "остановить")) {
+            return 1;
+        }
+    }
+    if (wc <= 4 && has_playback_media_noun(norm) &&
+        (str_has_word_prefix(norm, "пауз") || str_has_word(norm, "стоп") ||
+         str_has_word(norm, "хватит") || str_has_word_prefix(norm, "останов"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_next_track_command(const char *lower) {
+    char norm[256];
+    unsigned long wc = normalize_voice_command(lower, norm, sizeof(norm));
+    if (wc == 0 || looks_like_alice_question(norm)) return 0;
+
+    int has_kw = str_has_word(norm, "дальше") ||
+                 str_has_word_prefix(norm, "следующ") ||
+                 str_has_word(norm, "переключи") ||
+                 str_has_word(norm, "пропусти");
+    if (!has_kw) return 0;
+    if (is_short_or_polite(norm, wc)) return 1;
+    if (wc <= 5 && has_playback_media_noun(norm)) return 1;
+    if (wc <= 3 && str_has_word_prefix(norm, "следующ") &&
+        (str_has_word(norm, "включи") || str_has_word(norm, "поставь") ||
+         str_has_word(norm, "переключи") || str_has_word(norm, "давай"))) {
+        return 1;
+    }
+    if (wc <= 3 && str_has_word(norm, "дальше") &&
+        (str_has_word(norm, "переключи") || str_has_word(norm, "включи") || str_has_word(norm, "играй"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_prev_track_command(const char *lower) {
+    char norm[256];
+    unsigned long wc = normalize_voice_command(lower, norm, sizeof(norm));
+    if (wc == 0 || looks_like_alice_question(norm)) return 0;
+
+    if (is_short_or_polite(norm, wc) &&
+        (str_has_word(norm, "назад") ||
+         str_has_word_prefix(norm, "предыдущ") ||
+         str_has_word(norm, "прошлый") ||
+         str_has_word(norm, "прошлая") ||
+         str_has_word(norm, "прошлую"))) {
+        return 1;
+    }
+    int has_kw = str_has_word(norm, "назад") ||
+                 str_has_word_prefix(norm, "предыдущ") ||
+                 str_has_word_prefix(norm, "прошл");
+    if (!has_kw) return 0;
+    if (wc <= 5 && has_playback_media_noun(norm)) return 1;
+    if (wc <= 3 && (str_has_word_prefix(norm, "предыдущ") || str_has_word_prefix(norm, "прошл")) &&
+        (str_has_word(norm, "включи") || str_has_word(norm, "поставь") ||
+         str_has_word(norm, "верни") || str_has_word(norm, "переключи"))) {
+        return 1;
+    }
+    if (wc <= 3 && str_has_word(norm, "назад") &&
+        (str_has_word(norm, "верни") || str_has_word(norm, "переключи") || str_has_word(norm, "отмотай"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_resume_command(const char *lower) {
+    char norm[256];
+    unsigned long wc = normalize_voice_command(lower, norm, sizeof(norm));
+    if (wc == 0 || looks_like_alice_question(norm)) return 0;
+
+    if (str_contains(norm, "вруби музыку") ||
+        (str_contains(norm, "включи") && str_contains(norm, "музык"))) {
+        return 1;
+    }
+    int has_kw = str_has_word_prefix(norm, "продолж") ||
+                 str_has_word(norm, "играй") ||
+                 str_has_word_prefix(norm, "возобнов") ||
+                 str_has_word(norm, "заиграй");
+    if (!has_kw) return 0;
+    if (is_short_or_polite(norm, wc)) return 1;
+    if (wc <= 4 && (has_playback_media_noun(norm) || str_has_word_prefix(norm, "воспроизвед"))) return 1;
     return 0;
 }
 

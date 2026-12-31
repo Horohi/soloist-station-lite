@@ -19,6 +19,7 @@ if "service_controllers" not in production:
     production += "static void service_controllers(void) {}\n"
 prefix = r'''
 #define _POSIX_C_SOURCE 200809L
+#define SOLOIST_HOST_TEST 1
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,7 +98,15 @@ int main(void) {
     f=fopen("data/requests/track","r");if(f){fread(second_observation,1,sizeof(second_observation)-1,f);fclose(f);}
     steady=steady && !strcmp(final_observation,second_observation);
     printf("%s steady same-URI WebSocket updates do not rewrite observed track\n",steady?"PASS":"FAIL");
-    return !(responsive && ordered && signals && recovered && environment && fresh && steady);
+    // Issue #47: auto-repeat must capture generation just like auto-next
+    f=fopen("data/requests/generation","w");fputs("42\n",f);fclose(f);
+    unlink("order");
+    run_controller("auto-repeat","spotify:track:SAME");
+    for(int i=0;i<100;i++){/* MAIN_LOOP_PROLOGUE */ nanosleep(&tick,0);}
+    memset(output,0,sizeof(output));f=fopen("order","r");if(f){fread(output,1,sizeof(output)-1,f);fclose(f);}
+    int autorepeat_gen=!strcmp(output,"auto-repeat spotify:track:SAME 42\n");
+    printf("%s auto-repeat forwards generation token to control.sh\n",autorepeat_gen?"PASS":"FAIL");
+    return !(responsive && ordered && signals && recovered && environment && fresh && steady && autorepeat_gen);
 }
 '''
 driver = driver.replace("/* MAIN_LOOP_PROLOGUE */", loop_prologue)
@@ -105,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="soloist-admission-") as directory:
     temp = pathlib.Path(directory)
     (temp / "scripts").mkdir()
     (temp / "data").mkdir()
-    (temp / "scripts/control.sh").write_text('#!/bin/sh\n[ "$1" != fail ] || exit 7\n[ "$1" != next ] || sleep 1\nprintf "%s %s\\n" "$1" "$2" >> order\nprintf "%s:%s" "${LD_LIBRARY_PATH-unset}" "${LD_PRELOAD-unset}" > environment\nawk \'/^SigIgn:/ {print $2}\' /proc/$$/status > ignored\n[ "${SOLOIST_BRIDGE_ADMISSION:-}" != 1 ] || printf A >&3\n')
+    (temp / "scripts/control.sh").write_text('#!/bin/sh\n[ "$1" != fail ] || exit 7\n[ "$1" != next ] || sleep 1\nif [ -n "${3:-}" ]; then printf "%s %s %s\\n" "$1" "$2" "$3" >> order; else printf "%s %s\\n" "$1" "$2" >> order; fi\nprintf "%s:%s" "${LD_LIBRARY_PATH-unset}" "${LD_PRELOAD-unset}" > environment\nawk \'/^SigIgn:/ {print $2}\' /proc/$$/status > ignored\n[ "${SOLOIST_BRIDGE_ADMISSION:-}" != 1 ] || printf A >&3\n')
     (temp / "test.c").write_text(prefix + production + driver)
     compiler = [sys.argv[1], "cc"] if len(sys.argv) > 1 else ["cc"]
     executable = temp / "test"

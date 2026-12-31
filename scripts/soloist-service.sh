@@ -124,7 +124,14 @@ PLUM_ALSA_EOF
     *cucumber*|*amlogic,a5*|*amlogic,\ a5*)
         : "${APULSE_PLAYBACK_DEVICE:=plug:default}"
         : "${APULSE_EXTERNAL_VOLUME:=1}"
-        : "${APULSE_YIELD_PATH:=/tmp/soloist.yield.disabled}"
+        if [ -z "${APULSE_YIELD_PATH:-}" ]; then
+            if LC_ALL=C grep -Fqa "$(printf '\360\324Z\241')" "${SOLOIST_LIBASOUND_PATH:-/usr/lib/libasound.so.2.0.0}" 2>/dev/null ||
+               awk '$1 == 1024 && $4 == 496 {found=1; exit} END {exit !found}' "${SOLOIST_SHM_PATH:-/proc/sysvipc/shm}" 2>/dev/null; then
+                APULSE_YIELD_PATH=/tmp/soloist.yield
+            else
+                APULSE_YIELD_PATH=/tmp/soloist.yield.disabled
+            fi
+        fi
         : "${SOLOIST_DMIX_FIX:=1}"
         ;;
     *)
