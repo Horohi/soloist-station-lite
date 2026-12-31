@@ -254,7 +254,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh soloist-stall-watch.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -433,6 +433,14 @@ set -e
 export PATH="/bin:/usr/bin:/sbin:/usr/sbin:\$PATH"
 unset LD_LIBRARY_PATH LD_PRELOAD
 
+# Pin cwd to the install dir: soloist-bridge enables relative paths when it
+# starts from a directory that contains bin/soloist (the installer's temp
+# setup dir). That dir is deleted after install, cwd stays stale, and every
+# relative command (auto-next, clean-cache) then fails with
+# "can't open './scripts/control.sh'" — the bridge can no longer advance
+# tracks at song end (issue #47).
+cd /data/opt/soloist
+
 mkdir -p /data/opt/soloist/data /tmp/soloist_cache/cache /tmp/soloist_cache/Storage /data/opt/soloist/data/cache /data/opt/soloist/scripts
 if [ ! -L /data/opt/soloist/data/cache/Storage ]; then
     rm -rf /data/opt/soloist/data/cache/Storage 2>/dev/null || true
@@ -548,6 +556,10 @@ fi
 # Activation & RAM cache guard
 /bin/sh /data/opt/soloist/scripts/soloist-ram-guard.sh /data/opt/soloist &
 echo \$! > /data/opt/soloist/data/ram_guard.pid
+
+# Mid-track audio-stall watchdog (issue #47): skips a track whose soloist.log
+# position freezes mid-play (dead stream after a network blip).
+/bin/sh /data/opt/soloist/scripts/soloist-stall-watch.sh &
 START_EOF
 chmod 700 "$INSTALL_DIR/start.sh"   # contains the Soloist API key
 
