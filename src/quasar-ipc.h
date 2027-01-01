@@ -99,6 +99,7 @@ static int g_alsa_yield_active = 0;
 static int64_t g_alsa_yield_since_ms = 0;
 static int64_t g_tts_hold_until_ms = 0;
 static int g_tts_speaking_seen = 0;
+static int g_mini1_shared_dmix;
 static uint64_t g_alice_state = 0;
 static int64_t g_led_alice_yield_until_ms = 0;
 #define LED_VOLUME_YIELD_MS 3000
@@ -185,7 +186,10 @@ static int send_alice_tts(int quasar_fd, const char *text) {
     int alsa_released = 0;
     for (int waited_ms = 20; waited_ms <= 400; waited_ms += 20) {
         sys_msleep(20);
-        if (waited_ms >= 80 && sys_shmget(1024, 0, 0) == -2 /* ENOENT */) {
+        if (waited_ms < 80) continue;
+        int shm = sys_shmget(1024, 0, 0);
+        /* Mini 1 maind keeps its own dmix segment even after Soloist yields. */
+        if (shm == -2 /* ENOENT */ || (g_mini1_shared_dmix && waited_ms == 400 && shm >= 0)) {
             alsa_released = 1;
             break;
         }

@@ -1344,6 +1344,9 @@ static void check_tts_request(int quasar_fd) {
     else if (str_equal(code, "playerr")) phrase = "Не удалось запустить плейлист";
     else if (str_equal(code, "noplaylist")) phrase = "Сейчас не играет плейлист";
     else if (str_equal(code, "oauth")) phrase = "Подключите доступ к библиотеке Спотифай";
+    else if (str_equal(code, "queued")) { phrase = "Трек добавлен в очередь"; skip_cooldown = 1; }
+    else if (str_equal(code, "queuenomatch")) { phrase = "Не нашла подходящий трек в Спотифай"; skip_cooldown = 1; }
+    else if (str_equal(code, "queueerr")) { phrase = "Не удалось добавить трек в очередь"; skip_cooldown = 1; }
     else if (str_equal(code, "liked")) { phrase = "Трек добавлен в любимые"; skip_cooldown = 1; }
     else if (str_equal(code, "already_liked")) { phrase = "Трек уже в любимых"; skip_cooldown = 1; }
     else if (str_equal(code, "unliked")) { phrase = "Трек убран из любимых"; skip_cooldown = 1; }
@@ -1364,13 +1367,14 @@ static void check_tts_request(int quasar_fd) {
 
 static uint8_t quasar_buf[65536];
 static unsigned long quasar_buf_pos = 0;
-static uint8_t quasar_io_buf[16384];
+static uint8_t quasar_io_buf[65536];
 static unsigned long quasar_io_buf_pos = 0;
 static uint8_t quasar_vol_buf[16384];
 static unsigned long quasar_vol_buf_pos = 0;
 static uint8_t ws_buf[8192];
 static unsigned long ws_buf_pos = 0;
 static struct voice_request_state voice_requests;
+static struct io_voice_cycle io_cycle;
 
 static void join_path(char *dst, unsigned long max, const char *a, const char *b);
 
@@ -1490,7 +1494,7 @@ static void check_mode_request(void) {
     }
 }
 
-static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now) {
+static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now, int quasar_fd) {
     if (!fd_ptr || *fd_ptr < 0) return;
     if (revents & 0x0001) {
         long n = sys_read(*fd_ptr, quasar_io_buf + quasar_io_buf_pos, sizeof(quasar_io_buf) - quasar_io_buf_pos);
@@ -1507,10 +1511,21 @@ static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now) {
                           ((uint32_t)quasar_io_buf[2] << 16) |
                           ((uint32_t)quasar_io_buf[3] << 24);
             if (fl > sizeof(quasar_io_buf) - 4) {
+                /* Reconnect at a frame boundary instead of parsing the remaining payload. */
+                sys_close(*fd_ptr);
+                *fd_ptr = -1;
                 quasar_io_buf_pos = 0;
-                break;
+                return;
             }
             if (quasar_io_buf_pos < 4 + fl) break;
+            const uint8_t *text = 0;
+            unsigned long text_len = 0;
+            if (g_led_hw.is_mini1 && quasar_fd >= 0 &&
+                io_voice_request_read(&io_cycle, &voice_requests, quasar_io_buf + 4, fl,
+                                      &text, &text_len)) {
+                log_msg("[bridge] IOHub final voice request\n");
+                handle_voice_recognition(quasar_fd, (const char *)text, text_len);
+            }
             int media_state = 0;
             if (parse_quasar_io_media_state(quasar_io_buf + 4, fl, &media_state) &&
                 media_state == 2 && !yandex_music_active) {
@@ -1742,6 +1757,7 @@ void _start(void) {
     read_led_config();
     read_voice_mode_config();
     led_probe();
+    g_mini1_shared_dmix = g_led_hw.is_mini1;
     duck_shm_init();
 
     int quasar_fd = -1;
@@ -1792,6 +1808,7 @@ void _start(void) {
             int fd = connect_local_tcp(0xb626); // 9910 in big-endian
             if (fd >= 0) {
                 quasar_io_fd = fd;
+                io_cycle.len = 0;
                 log_msg("[bridge] Connected to Quasar IOHub on 127.0.0.1:9910\n");
             }
         }
@@ -2094,7 +2111,7 @@ void _start(void) {
 
             // Process incoming IOEvents from Quasar IOHub (9910)
             if (quasar_io_idx >= 0) {
-                handle_quasar_io_stream(&quasar_io_fd, pfd[quasar_io_idx].revents, now);
+                handle_quasar_io_stream(&quasar_io_fd, pfd[quasar_io_idx].revents, now, quasar_fd);
             }
 
             // Read Quasar Volume state stream (9921 stereo_pair)

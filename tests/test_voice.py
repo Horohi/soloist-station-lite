@@ -68,11 +68,36 @@ static void frame(int state, const char *id, const char *text, int final, int st
         r+=bytes(req+r,3,"shared-dialog",13); req[r++]=32; req[r++]=(uint8_t)started;
         s+=bytes(st+s,15,req,r);
     }
+    if(wrapper==85) {
+        static struct io_voice_cycle cycle;
+        uint8_t dialog[2300], io[2500];
+        unsigned long d=bytes(dialog,2,st,s), z=bytes(io,34,dialog,d);
+        unsigned long n=bytes(out,252,io,z); n+=vi(out+n,253*8); n+=vi(out+n,85);
+        const uint8_t *phrase=0; unsigned long size=0;
+        if(io_voice_request_read(&cycle,&cache,out,n,&phrase,&size))
+            handle_voice_recognition(0,(const char*)phrase,size);
+        return;
+    }
     o+=bytes(out+o,wrapper?252:3,st,s);
     if(wrapper) {o+=vi(out+o,253*8);o+=vi(out+o,wrapper);}
     process(out,o);
 }
 int main(void) {
+    reset(); frame(3,"mini1","какой сейчас режим",1,1,85);
+    check(count==0,"IOHub retained snapshot on connect ignored");
+    frame(1,"mini1","какой",0,1,85);
+    frame(1,"other","другая фраза",1,1,85);
+    check(count==0,"IOHub partial and unrelated ID ignored");
+    frame(1,"mini1","",1,1,85);
+    check(count==0,"empty final does not consume listening cycle");
+    frame(1,"mini1","какой сейчас режим",1,1,85);
+    frame(3,"mini1","какой сейчас режим",1,1,85);
+    frame(3,"mini1","какой сейчас режим",1,1,3);
+    check(count==1 && !strcmp(received,"какой сейчас режим"),"Mini 1 repeated IOHub and native finals dispatch once");
+    frame(1,"second","какой",0,1,85);
+    frame(3,"second","какой сейчас режим",1,1,3);
+    frame(3,"second","какой сейчас режим",1,1,85);
+    check(count==2,"native final first also dispatches once");
     reset(); frame(3,"partial","включи песню",0,1,0);
     check(count==0,"PROCESSING partial must wait");
     frame(3,"partial","включи песню Don't Stop Me Now",1,1,0);

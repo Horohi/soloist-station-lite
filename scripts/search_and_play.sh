@@ -64,7 +64,7 @@ signal_led_fx() {
     fi
 }
 
-signal_error_tts() {
+signal_tts() {
     request_current || return 0
     _tts_tmp="$STATE_DIR/tts.$$"
     if printf '%s\n' "$1" > "$_tts_tmp" 2>/dev/null; then
@@ -76,7 +76,7 @@ check_auth_error_tts() {
     _st=$(request_cli status 2>/dev/null || true)
     case "$_st" in
         *'logged in: no'*)
-            signal_error_tts auth
+            signal_tts auth
             return 0
             ;;
     esac
@@ -92,14 +92,15 @@ dispatch_play_fx() {
     fi
     if [ "$_rc" -eq 0 ]; then
         signal_led_fx play
+        if [ "$QUEUE" = 1 ]; then signal_tts queued; fi
     else
-        if [ "$REMOTE" = 1 ]; then
-            if ! check_auth_error_tts; then
-                signal_error_tts nodev
-            fi
-        else
-            if ! check_auth_error_tts && { [ "${START_FIRST:-0}" = 1 ] || [ -n "${PLAYLIST_SHORTCUT:-}" ]; }; then
-                signal_error_tts playerr
+        if ! check_auth_error_tts; then
+            if [ "$REMOTE" = 1 ]; then
+                signal_tts nodev
+            elif [ "$QUEUE" = 1 ]; then
+                signal_tts queueerr
+            elif [ "${START_FIRST:-0}" = 1 ] || [ -n "${PLAYLIST_SHORTCUT:-}" ]; then
+                signal_tts playerr
             fi
         fi
         signal_led_fx err
@@ -201,7 +202,7 @@ if [ "$FIRST_TERM" != "$TERM" ]; then
             NOW_STATE=$(request_cli now --json) || personal_error 'Could not read the current Spotify context'
             URI=$(printf '%s\n' "$NOW_STATE" |
                 SOLOIST_PLAYLIST_CONTEXT=1 LC_ALL=C awk -f "$BASE_DIR/scripts/spotify-search.awk") ||
-                { signal_error_tts noplaylist; personal_error 'No current Spotify playlist context'; }
+                { signal_tts noplaylist; personal_error 'No current Spotify playlist context'; }
             dispatch_play_fx "$URI"
             exit $? ;;
         'плейлист '*)
@@ -243,6 +244,14 @@ case "$TERM" in
     "песню "*|"песня "*|"трек "*)
         TYPE="track"; EXPLICIT_TYPE=1; TERM="${TERM#* }" ;;
 esac
+queue_artist=off
+if [ "$QUEUE" = 1 ]; then
+    if [ "$TYPE" = artist ]; then
+        queue_artist=required
+    elif [ "$EXPLICIT_TYPE" = 0 ]; then
+        queue_artist=fallback
+    fi
+fi
 if [ "$RADIO" = 1 ] || [ "$QUEUE" = 1 ]; then
     TYPE=track
 fi
@@ -308,7 +317,7 @@ fi
 # Spotify API Configuration
 if [ ! -f "$API_CONF" ]; then
     echo "[search] Missing API configuration; playback unchanged" >> "$LOG"
-    signal_error_tts cfg
+    signal_tts cfg
     signal_led_fx err
     exit 1
 fi
@@ -316,7 +325,7 @@ fi
 . "$API_CONF"
 if [ -z "$SPOTIFY_CLIENT_ID" ] || [ -z "$SPOTIFY_CLIENT_SECRET" ]; then
     echo "[search] Spotify API keys not set in $API_CONF" >> "$LOG"
-    signal_error_tts cfg
+    signal_tts cfg
     signal_led_fx err
     exit 1
 fi
@@ -407,12 +416,12 @@ api_request() {
     case "$UNTIL" in ''|*[!0-9]*) UNTIL=0;; esac
     if [ "$NOW" -lt "$UNTIL" ]; then
         echo "[search] Spotify cooldown active; request discarded" >> "$LOG"
-        signal_error_tts limit
+        signal_tts limit
         return 1
     fi
     HTTP_STATUS=$("$CURL_BIN" $CURL_OPTS -D "$STATE_DIR/headers.$$" -o "$STATE_DIR/body.$$" -w '%{http_code}' "$@") || {
         echo "[search] HTTP transport failed; playback unchanged" >> "$LOG"
-        signal_error_tts net
+        signal_tts net
         trigger_network_check
         return 1
     }
@@ -421,7 +430,7 @@ api_request() {
         RETRY=$(awk 'tolower($1)=="retry-after:" {gsub(/\r/,"",$2); value=$2}
             END {if(value ~ /^[0-9]+$/ && length(value)<=9) printf "%.0f",value+0; else print 60}' "$STATE_DIR/headers.$$")
         printf '%s\n' "$((NOW + RETRY))" > "$STATE_DIR/cooldown"
-        signal_error_tts limit
+        signal_tts limit
     fi
     case "$HTTP_STATUS" in
         2??)
@@ -437,10 +446,10 @@ api_request() {
         403|5??)
             if [ "$HTTP_STATUS" = 403 ] && grep -qi 'unavailable in this country' "$STATE_DIR/body.$$" 2>/dev/null; then
                 echo "[search] HTTP 403 (Spotify is unavailable in this country); playback unchanged" >> "$LOG"
-                signal_error_tts geo
+                signal_tts geo
             else
                 echo "[search] HTTP $HTTP_STATUS; playback unchanged" >> "$LOG"
-                signal_error_tts net
+                signal_tts net
             fi
             trigger_network_check
             return 1;;
@@ -464,7 +473,7 @@ if [ -z "$TOKEN" ]; then
         --data-urlencode "client_id=$SPOTIFY_CLIENT_ID" \
         --data-urlencode "client_secret=$SPOTIFY_CLIENT_SECRET") || _arc=$?
     if [ "$_arc" -ne 0 ]; then
-        [ "$_arc" -ne 2 ] || signal_error_tts cfg
+        [ "$_arc" -ne 2 ] || signal_tts cfg
         signal_led_fx err
         exit 1
     fi
@@ -492,7 +501,7 @@ search_catalog() {
     query=$1
     types=$2
     contexts=$3
-    set -- -G --max-filesize 524288 --data-urlencode "q=$query" --data-urlencode "type=$types" --data-urlencode 'limit=10'
+    set -- -G --compressed --max-time 40 --max-filesize 524288 --data-urlencode "q=$query" --data-urlencode "type=$types" --data-urlencode 'limit=10'
     if [ -n "$MARKET" ]; then
         set -- "$@" --data-urlencode "market=$MARKET"
     fi
@@ -501,7 +510,7 @@ search_catalog() {
     request_current || return 1
     printf '%s' "$response" |
         LC_ALL=C SOLOIST_SEARCH_TERM="$TERM" SOLOIST_SEARCH_ARTIST="$ARTIST" \
-            awk -v type="$TYPE" -v contexts="$contexts" -v censor="$CENSORSHIP" \
+            awk -v queue_artist="$queue_artist" -v type="$TYPE" -v contexts="$contexts" -v censor="$CENSORSHIP" \
             -v allow_generic="$ALLOW_GENERIC" -f "$BASE_DIR/scripts/spotify-search.awk"
 }
 
@@ -554,6 +563,7 @@ if [ -n "$URI" ]; then
 else
     [ "$TYPE" != playlist ] || personal_error 'Playlist name not found or ambiguous'
     echo "[search] No usable match; playback unchanged" >> "$LOG"
+    if [ "$QUEUE" = 1 ]; then signal_tts queuenomatch; fi
     signal_led_fx err
     exit 1
 fi

@@ -28,6 +28,7 @@ struct led_hardware_info {
     int is_zero_indexed; // 1 for cucumber (ring0..ring23), 0 for micro/plum/mini2 (ring1..ringN)
     char prefix[32];     // e.g. "/sys/class/leds/micro:"
     int is_plum;         // requires restoring trigger led_ring_fb
+    int is_mini1;        // Board detection is independent of access to the I2C bus.
     int is_sn3236;       // 1 for Station Mini 1 (YNDX-0004): SN3236 on /dev/i2c-0 addr 0x3c
     int i2c_fd_plus1;    // 0 = closed, >0 = open fd + 1
 };
@@ -487,10 +488,13 @@ static void led_probe(void) {
                        file_contains_substr("/proc/device-tree/compatible", "station-mini");
         if (has_mini &&
             !file_contains_substr("/proc/device-tree/compatible", "mini2") &&
+            !file_contains_substr("/proc/device-tree/compatible", "mini_2") &&
+            !file_contains_substr("/proc/device-tree/compatible", "mini_3") &&
             !file_contains_substr("/proc/device-tree/compatible", "mini3")) {
             is_mini1 = 1;
         }
     }
+    g_led_hw.is_mini1 = is_mini1;
     if (is_mini1 && sn3236_open_bus() >= 0) {
         g_led_hw.detected = 1;
         g_led_hw.num_zones = 6;
