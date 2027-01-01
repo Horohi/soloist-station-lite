@@ -1650,7 +1650,7 @@ verify_tui_player_health() {
     _h_try=0
     _h_max="${SOLOIST_HEALTH_RETRIES:-6}"
     while [ "$_h_try" -lt "$_h_max" ]; do
-        _h_out=$(run_tui_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        _h_out=$(run_tui_soloist_ctl ctl -w "127.0.0.1:$(sh "$BASE_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" status 2>/dev/null || true)
         if [ -n "$_h_out" ]; then
             HEALTH_PLAYER_OK=1
             case "$_h_out" in
@@ -1783,7 +1783,8 @@ apply_setup_config() {
             verify_tui_player_health
             if [ "$HEALTH_PLAYER_OK" != 1 ]; then
                 _setup_ok=0
-                printf '  %s✕%s Служба запущена, но плеер не отвечает на 127.0.0.1:9090 (проверьте: soloist logs)\n' "$BRED" "$NC"
+                printf '  %s✕%s Служба запущена, но плеер не отвечает на 127.0.0.1:%s (проверьте: soloist logs)\n' "$BRED" "$NC" \
+                    "$(sh "$BASE_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)"
             else
                 printf '  %s✓%s Служба перезапущена, плеер отвечает\n' "$GREEN" "$NC"
             fi

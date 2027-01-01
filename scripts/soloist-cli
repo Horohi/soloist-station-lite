@@ -221,7 +221,7 @@ cmd_status() {
 
     # Soloist API status
     if [ -x "$INSTALL_DIR/bin/soloist" ]; then
-        STATUS_OUT=$(run_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        STATUS_OUT=$(run_soloist_ctl ctl -w "127.0.0.1:$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" status 2>/dev/null || true)
         if [ -n "$STATUS_OUT" ]; then
             printf "\n${BOLD}Spotify API & Сессия:${NC}\n"
             printf "%s\n" "$STATUS_OUT" | sed 's/^/  /'
@@ -399,7 +399,7 @@ cmd_doctor() {
     if [ -z "$player" ]; then
         printf 'Soloist session: unavailable (player stopped)\n'
     elif [ -x "$INSTALL_DIR/bin/soloist" ]; then
-        session_out=$(run_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        session_out=$(run_soloist_ctl ctl -w "127.0.0.1:$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" status 2>/dev/null || true)
         case "$session_out" in
             *'logged in: yes'*) printf 'Soloist session: logged in\n' ;;
             *'logged in: no'*) printf 'Soloist session: not logged in\n' ;;
@@ -699,7 +699,7 @@ verify_player_health() {
     _h_max="${SOLOIST_HEALTH_RETRIES:-6}"
     _h_out=""
     while [ "$_h_try" -lt "$_h_max" ]; do
-        _h_out=$(run_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        _h_out=$(run_soloist_ctl ctl -w "127.0.0.1:$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" status 2>/dev/null || true)
         if [ -n "$_h_out" ]; then
             HEALTH_PLAYER_OK=1
             case "$_h_out" in
@@ -717,7 +717,7 @@ verify_player_health() {
 report_post_start_health() {
     verify_player_health
     if [ "$HEALTH_PLAYER_OK" != 1 ]; then
-        printf "${RED}Служба запущена, но плеер не отвечает на 127.0.0.1:9090 (проверьте: soloist status и soloist logs).${NC}\n" >&2
+        printf "${RED}Служба запущена, но плеер не отвечает на 127.0.0.1:%s (проверьте: soloist status и soloist logs).${NC}\n" "$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" >&2
         return 1
     fi
     printf "${GREEN}Служба запущена, плеер отвечает.${NC}\n"

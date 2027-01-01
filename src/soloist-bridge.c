@@ -1548,6 +1548,19 @@ static int connect_local_tcp(uint16_t port_be) {
     return -1;
 }
 
+/* Port of the Soloist WS, saved by scripts/soloist-port.sh before the player starts.
+ * 9090 unless the firmware already uses it (pw-yaape on Station 3). */
+static int read_soloist_port(void) {
+    int fd = sys_open("/tmp/soloist.port", 0 /* O_RDONLY */, 0);
+    if (fd < 0) return 9090;
+    char buf[8];
+    long n = sys_read(fd, buf, sizeof(buf));
+    sys_close(fd);
+    int port = 0;
+    for (long i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) port = port * 10 + (buf[i] - '0');
+    return port > 0 && port < 65536 ? port : 9090;
+}
+
 #define MAX_INPUT_DEVS 8
 static int input_fds[MAX_INPUT_DEVS];
 static int num_input_fds = 0;
@@ -1801,16 +1814,18 @@ void _start(void) {
         // 3. Ensure Soloist WS connection
         if (soloist_ws_fd < 0 && now - last_soloist_ws_retry >= 3000) {
             last_soloist_ws_retry = now;
-            int fd = connect_local_tcp(0x8223); // 9090 in big-endian
+            int port = read_soloist_port();
+            int fd = connect_local_tcp((uint16_t)((port & 0xff) << 8 | port >> 8));
             if (fd >= 0) {
                 soloist_ws_fd = fd;
                 soloist_ws_handshake = 0;
                 ws_initial_vol_synced = 0;
                 current_soloist_vol = -1;
                 ws_buf_pos = 0;
-                const char *req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+                const char *req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
                 sys_write(soloist_ws_fd, req, str_len(req));
-                log_msg("[bridge] Connected to Soloist WS on 127.0.0.1:9090\n");
+                log_msg(port == 9090 ? "[bridge] Connected to Soloist WS on 127.0.0.1:9090\n"
+                                     : "[bridge] Connected to Soloist WS on a spare port (see /tmp/soloist.port)\n");
             }
         }
 

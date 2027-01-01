@@ -155,6 +155,9 @@ export MALLOC_MMAP_THRESHOLD_=131072
 # Sync initial Soloist volume with current speaker/Alice ALSA Master level
 INIT_VOL=$(/bin/sh "$PKG_DIR/scripts/soloist-mixer.sh" initial 2>/dev/null || echo 20)
 
+# The firmware of some Stations already listens on 9090
+WS_PORT=$(/bin/sh "$PKG_DIR/scripts/soloist-port.sh" pick 2>/dev/null || echo 9090)
+
 export LD_LIBRARY_PATH="$PKG_DIR/lib64"
 DUCK_LIB=""
 [ -f "$PKG_DIR/lib64/libsoloist_duck.so" ] && DUCK_LIB="$PKG_DIR/lib64/libsoloist_duck.so"
@@ -168,7 +171,7 @@ if [ -x "$LD_SO" ] && ! "$PKG_DIR/bin/soloist" --help >/dev/null 2>&1; then
             -k "$API_KEY" \
             -D "$DATA_DIR" \
             -C "$CACHE_DIR" \
-            -w 127.0.0.1:9090 \
+            -w "127.0.0.1:$WS_PORT" \
             --initial-volume "$INIT_VOL"
     else
         exec "$LD_SO" --library-path "$PKG_DIR/lib64" --argv0 "$PKG_DIR/bin/soloist" \
@@ -177,7 +180,7 @@ if [ -x "$LD_SO" ] && ! "$PKG_DIR/bin/soloist" --help >/dev/null 2>&1; then
             -k "$API_KEY" \
             -D "$DATA_DIR" \
             -C "$CACHE_DIR" \
-            -w 127.0.0.1:9090 \
+            -w "127.0.0.1:$WS_PORT" \
             --initial-volume "$INIT_VOL"
     fi
 fi
@@ -188,5 +191,5 @@ exec "$PKG_DIR/bin/soloist" \
     -k "$API_KEY" \
     -D "$DATA_DIR" \
     -C "$CACHE_DIR" \
-    -w 127.0.0.1:9090 \
+    -w "127.0.0.1:$WS_PORT" \
     --initial-volume "$INIT_VOL"

@@ -254,7 +254,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh soloist-mixer.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh soloist-mixer.sh soloist-port.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -530,6 +530,9 @@ INIT_VOL=\$(/bin/sh /data/opt/soloist/scripts/soloist-mixer.sh initial 2>/dev/nu
 
 API_KEY="$API_KEY"
 
+# The firmware of some Stations already listens on 9090
+WS_PORT=\$(/bin/sh /data/opt/soloist/scripts/soloist-port.sh pick 2>/dev/null || echo 9090)
+
 DUCK_PRELOAD=""
 [ -f "/data/opt/soloist/lib64/libsoloist_duck.so" ] && DUCK_PRELOAD="/data/opt/soloist/lib64/libsoloist_duck.so"
 LD_LIBRARY_PATH="/data/opt/soloist/lib64" \\
@@ -539,7 +542,7 @@ nohup /data/opt/soloist/bin/soloist \\
     -k "\$API_KEY" \\
     -D /data/opt/soloist/data \\
     -C /tmp/soloist_cache \\
-    -w 127.0.0.1:9090 \\
+    -w "127.0.0.1:\$WS_PORT" \\
     --initial-volume "\$INIT_VOL" > /tmp/soloist.log 2>&1 &
 
 echo \$! > /data/opt/soloist/data/soloist.pid
@@ -578,13 +581,14 @@ if [ "$_start_rc" != 0 ]; then
 fi
 
 _ctl_status=""
+_ws_port=$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)
 _ctl_try=0
 _ld_so="$INSTALL_DIR/lib64/ld-linux-aarch64.so.1"
 while [ "$_ctl_try" -lt "${SOLOIST_HEALTH_RETRIES:-6}" ]; do
     if [ -x "$_ld_so" ] && ! LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" --help >/dev/null 2>&1; then
-        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$_ld_so" --library-path "$INSTALL_DIR/lib64" --argv0 "$INSTALL_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$_ld_so" --library-path "$INSTALL_DIR/lib64" --argv0 "$INSTALL_DIR/bin/soloist" "$INSTALL_DIR/bin/soloist" ctl -w "127.0.0.1:$_ws_port" status 2>/dev/null || true)
     else
-        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+        _ctl_status=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w "127.0.0.1:$_ws_port" status 2>/dev/null || true)
     fi
     [ -n "$_ctl_status" ] && break
     _ctl_try=$((_ctl_try + 1))
@@ -592,14 +596,14 @@ while [ "$_ctl_try" -lt "${SOLOIST_HEALTH_RETRIES:-6}" ]; do
 done
 
 if [ -z "$_ctl_status" ]; then
-    echo "ERROR: Служба запущена, но плеер не отвечает на 127.0.0.1:9090. Проверьте: soloist status и soloist logs" >&2
+    echo "ERROR: Служба запущена, но плеер не отвечает на 127.0.0.1:$_ws_port. Проверьте: soloist status и soloist logs" >&2
     exit 1
 fi
 
 echo ""
 echo "=== Установка успешно завершена! ==="
 echo "Имя устройства в Spotify: $DEVICE_NAME"
-echo "Состояние плеера:         отвечает (127.0.0.1:9090)"
+echo "Состояние плеера:         отвечает (127.0.0.1:$_ws_port)"
 case "$_ctl_status" in
     *'logged in: yes'*) echo "Вход в Spotify:           выполнен" ;;
     *'logged in: no'*)  echo "Вход в Spotify:           не выполнен (выберите колонку в Spotify или проверьте API Key/сеть)" ;;
