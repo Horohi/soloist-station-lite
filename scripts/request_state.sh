@@ -69,9 +69,11 @@ request_exec_soloist() {
     fi
 }
 
+WS_PORT=$(sh "$BASE_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)
+
 # The CLI cannot retain either lock after its worker exits.
 request_cli() {
-    (trap - EXIT; exec 8>&- 9>&-; request_exec_soloist ctl -w 127.0.0.1:9090 "$@") > "$STATE_DIR/cli.$$" 2>/dev/null &
+    (trap - EXIT; exec 8>&- 9>&-; request_exec_soloist ctl -w "127.0.0.1:$WS_PORT" "$@") > "$STATE_DIR/cli.$$" 2>/dev/null &
     CLI_PID=$!
     CLI_TICKS_LEFT=${CLI_TICKS_LEFT:-30}
     cli_timed_out=0

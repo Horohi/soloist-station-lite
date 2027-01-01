@@ -8,6 +8,32 @@ case "$INSTALL_DIR" in ''|*[!A-Za-z0-9_./-]*) exit 1;; esac
 START="$INSTALL_DIR/start.sh"
 [ -f "$START" ] || exit 0
 
+# Older start.sh files pin 127.0.0.1:9090. The launch may also be wrapped as
+# "nohup env ... /bin/soloist", so find it by the -w line.
+if [ -f "$INSTALL_DIR/scripts/soloist-port.sh" ] &&
+   grep -Eq '^[[:space:]]*-w 127\.0\.0\.1:[0-9]+ \\$' "$START" && ! grep -q '^WS_PORT=' "$START"; then
+    (
+        umask 077
+        TMP_PORT=$(mktemp "$INSTALL_DIR/.start.sh.XXXXXX") || exit 1
+        trap 'rm -f "$TMP_PORT"' EXIT
+        awk -v dir="$INSTALL_DIR" '
+            {lines[NR] = $0}
+            !at && /^[[:space:]]*-w 127\.0\.0\.1:[0-9]+ \\$/ {at = NR; sub(/-w 127\.0\.0\.1:[0-9]+/, "-w \"127.0.0.1:$WS_PORT\"", lines[NR])}
+            END {
+                first = at
+                while (first > 1 && lines[first - 1] ~ /\\$/) first--
+                for (i = 1; i <= NR; i++) {
+                    if (i == first) print "WS_PORT=$(/bin/sh " dir "/scripts/soloist-port.sh pick 2>/dev/null || echo 9090)"
+                    print lines[i]
+                }
+            }
+        ' "$START" > "$TMP_PORT"
+        sh -n "$TMP_PORT"
+        chmod 700 "$TMP_PORT"
+        mv -f "$TMP_PORT" "$START"
+    )
+fi
+
 COMPAT="${SOLOIST_DT_COMPAT:-}"
 if [ -z "$COMPAT" ] && [ -f /proc/device-tree/compatible ]; then
     COMPAT=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)

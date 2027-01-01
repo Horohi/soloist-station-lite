@@ -7,11 +7,13 @@ unset LD_LIBRARY_PATH LD_PRELOAD
 INSTALL_DIR="${1:-/data/opt/soloist}"
 CACHE_DIR="${2:-/tmp/soloist_cache/cache}"
 
+WS_PORT=$(sh "$INSTALL_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)
+
 for attempt in $(seq 1 15); do
     sleep 2
-    STATUS=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+    STATUS=$(LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w "127.0.0.1:$WS_PORT" status 2>/dev/null || true)
     if echo "$STATUS" | grep -qi "logged in: yes"; then
-        LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 || true
+        LD_LIBRARY_PATH="$INSTALL_DIR/lib64" "$INSTALL_DIR/bin/soloist" ctl -w "127.0.0.1:$WS_PORT" activate >/dev/null 2>&1 || true
         break
     fi
 done

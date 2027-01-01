@@ -73,7 +73,7 @@ elif [ "$1" = clean-cache-full ]; then
 elif [ "$1" = volume ]; then
     exec /bin/sh "$BASE_DIR/scripts/soloist-mixer.sh" set "${2:-50}"
 elif [ "$1" = what-is-playing ]; then
-    (request_exec_soloist ctl -w 127.0.0.1:9090 now 2>/dev/null) || echo "Nothing is playing"
+    (request_exec_soloist ctl -w "127.0.0.1:$WS_PORT" now 2>/dev/null) || echo "Nothing is playing"
     exit 0
 fi
 if [ "$1" = search ] || [ "$1" = search-remote ] || [ "$1" = enqueue ]; then

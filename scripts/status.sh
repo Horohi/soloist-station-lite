@@ -21,11 +21,13 @@ run_soloist() {
     fi
 }
 
+WS_PORT=$(sh "$BASE_DIR/scripts/soloist-port.sh" 2>/dev/null || echo 9090)
+
 echo "=== Spotify Soloist Status ==="
-run_soloist ctl -w 127.0.0.1:9090 status 2>/dev/null || echo "Soloist daemon: NOT RUNNING"
+run_soloist ctl -w "127.0.0.1:$WS_PORT" status 2>/dev/null || echo "Soloist daemon: NOT RUNNING"
 echo ""
 echo "=== Current Track ==="
-run_soloist ctl -w 127.0.0.1:9090 now 2>/dev/null || echo "No track active"
+run_soloist ctl -w "127.0.0.1:$WS_PORT" now 2>/dev/null || echo "No track active"
 echo ""
 echo "=== Processes ==="
 ps aux | grep -E 'soloist|soloist-bridge' | grep -v grep

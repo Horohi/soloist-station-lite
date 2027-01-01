@@ -192,14 +192,15 @@ start_daemons() {
         _bin="$1/bin/soloist"
         _lib="$1/lib64"
         _ld="$_lib/ld-linux-aarch64.so.1"
+        _port=$(sh "$1/scripts/soloist-port.sh" 2>/dev/null || echo 9090)
         for i in 1 2 3 4 5; do
             sleep 2
             _sp=$(cat "$2/soloist.pid" 2>/dev/null || true)
             [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null || break
             if [ -x "$_ld" ] && ! LD_LIBRARY_PATH="$_lib" "$_bin" --help >/dev/null 2>&1; then
-                LD_LIBRARY_PATH="$_lib" "$_ld" --library-path "$_lib" --argv0 "$_bin" "$_bin" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 && break
+                LD_LIBRARY_PATH="$_lib" "$_ld" --library-path "$_lib" --argv0 "$_bin" "$_bin" ctl -w "127.0.0.1:$_port" activate >/dev/null 2>&1 && break
             else
-                LD_LIBRARY_PATH="$_lib" "$_bin" ctl -w 127.0.0.1:9090 activate >/dev/null 2>&1 && break
+                LD_LIBRARY_PATH="$_lib" "$_bin" ctl -w "127.0.0.1:$_port" activate >/dev/null 2>&1 && break
             fi
         done
     ' sh "$PKG_SHARE" "$DATA_ROOT" >/dev/null 2>&1 &
@@ -297,7 +298,7 @@ run_foreground() {
             { [ "$_bridge_expected" != 1 ] || pid_alive "$DATA_ROOT/bridge.pid" soloist-bridge; } || break
         _since_start=$(add_secs "$_since_start" "$_wd_sleep")
         if [ "$_boot_login_done" != 1 ] && ! lt_num "$_since_start" "$_login_check_after"; then
-            _ctl_out=$(run_soloist_ctl ctl -w 127.0.0.1:9090 status 2>/dev/null || true)
+            _ctl_out=$(run_soloist_ctl ctl -w "127.0.0.1:$(sh "$PKG_SHARE/scripts/soloist-port.sh" 2>/dev/null || echo 9090)" status 2>/dev/null || true)
             case "$_ctl_out" in
                 *'logged in: yes'*)
                     _boot_login_done=1

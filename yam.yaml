@@ -26,6 +26,7 @@ files:
   share/horohi.soloist/lib64/: lib64/
   share/horohi.soloist/scripts/control.sh: scripts/control.sh
   share/horohi.soloist/scripts/soloist-mixer.sh: scripts/soloist-mixer.sh
+  share/horohi.soloist/scripts/soloist-port.sh: scripts/soloist-port.sh
   share/horohi.soloist/scripts/request_state.sh: scripts/request_state.sh
   share/horohi.soloist/scripts/search_and_play.sh: scripts/search_and_play.sh
   share/horohi.soloist/scripts/spotify-search.awk: scripts/spotify-search.awk
