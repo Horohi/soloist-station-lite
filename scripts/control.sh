@@ -71,11 +71,7 @@ elif [ "$1" = clean-cache-full ]; then
     fi
     exit 0
 elif [ "$1" = volume ]; then
-    vol="${2:-50}"
-    amixer set Master "${vol}%" >/dev/null 2>&1 || \
-    amixer set 'Master Playback Volume' "${vol}%" >/dev/null 2>&1 || \
-    amixer sset Master "${vol}%" >/dev/null 2>&1 || true
-    exit 0
+    exec /bin/sh "$BASE_DIR/scripts/soloist-mixer.sh" set "${2:-50}"
 elif [ "$1" = what-is-playing ]; then
     (request_exec_soloist ctl -w 127.0.0.1:9090 now 2>/dev/null) || echo "Nothing is playing"
     exit 0

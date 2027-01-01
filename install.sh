@@ -254,7 +254,7 @@ if [ -f "$SCRIPT_DIR/scripts/search_and_play.sh" ]; then
     chmod 755 "$INSTALL_DIR/scripts/search_and_play.sh"
 fi
 
-for helper in control.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
+for helper in control.sh soloist-mixer.sh request_state.sh soloist-cli soloist-tui.sh soloist-service.sh soloist-ram-guard.sh migrate-standalone-guard.sh migrate-standalone-start.sh spotify-library.sh spotify-network.sh spotify-search.awk; do
     if [ -f "$SCRIPT_DIR/scripts/$helper" ]; then
         cp -f "$SCRIPT_DIR/scripts/$helper" "$INSTALL_DIR/scripts/$helper"
         chmod 755 "$INSTALL_DIR/scripts/$helper"
@@ -270,7 +270,7 @@ if [ -f "$SCRIPT_DIR/scripts/soloist-cli" ]; then
     ln -sf "$INSTALL_DIR/bin/soloist-cli" /data/opt/bin/soloistctl 2>/dev/null || true
 fi
 
-printf "v1.6.3\n" > "$INSTALL_DIR/version"
+printf "v1.6.4\n" > "$INSTALL_DIR/version"
 
 # Spotify Search API, LED, and Voice Mode Credentials
 if { [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; } || \
@@ -433,6 +433,9 @@ set -e
 export PATH="/bin:/usr/bin:/sbin:/usr/sbin:\$PATH"
 unset LD_LIBRARY_PATH LD_PRELOAD
 
+# Pin cwd so relative YAM-mode paths in soloist-bridge never dangle if install.sh ran from /tmp
+cd /data/opt/soloist
+
 mkdir -p /data/opt/soloist/data /tmp/soloist_cache/cache /tmp/soloist_cache/Storage /data/opt/soloist/data/cache /data/opt/soloist/scripts
 if [ ! -L /data/opt/soloist/data/cache/Storage ]; then
     rm -rf /data/opt/soloist/data/cache/Storage 2>/dev/null || true
@@ -495,7 +498,16 @@ PLUM_ALSA_EOF
     *cucumber*|*amlogic,a5*|*amlogic,\ a5*)
         export APULSE_PLAYBACK_DEVICE="plug:default"
         export APULSE_EXTERNAL_VOLUME=1
-        export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled
+        _cuc_dmix_496=0
+        if LC_ALL=C grep -Fqa "\$(printf '\360\324Z\241')" "\${SOLOIST_LIBASOUND_PATH:-/usr/lib/libasound.so.2.0.0}" 2>/dev/null ||
+           awk '\$1 == 1024 && \$4 == 496 {found=1; exit} END {exit !found}' "\${SOLOIST_SHM_PATH:-/proc/sysvipc/shm}" 2>/dev/null; then
+            _cuc_dmix_496=1
+        fi
+        if [ "\$_cuc_dmix_496" = 1 ]; then
+            export APULSE_YIELD_PATH=/tmp/soloist.yield
+        else
+            export APULSE_YIELD_PATH=/tmp/soloist.yield.disabled
+        fi
         export SOLOIST_DMIX_FIX=1
         ;;
     *)
@@ -514,12 +526,7 @@ export MALLOC_TRIM_THRESHOLD_=131072
 export MALLOC_MMAP_THRESHOLD_=131072
 
 # Sync initial Soloist volume with current speaker/Alice ALSA Master level
-INIT_VOL=\$(amixer get Master 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", \$2); print \$2; exit }' || true)
-if [ -z "\$INIT_VOL" ]; then
-    INIT_VOL=\$(amixer get 'Master Playback Volume' 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", \$2); print \$2; exit }' || true)
-fi
-case "\$INIT_VOL" in ''|*[!0-9]*) INIT_VOL=20 ;; esac
-[ "\$INIT_VOL" -le 100 ] || INIT_VOL=100
+INIT_VOL=\$(/bin/sh /data/opt/soloist/scripts/soloist-mixer.sh initial 2>/dev/null || echo 20)
 
 API_KEY="$API_KEY"
 

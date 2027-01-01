@@ -1,5 +1,5 @@
 name: horohi/soloist
-version: 1.6.3
+version: 1.6.4
 license: MIT
 description: Spotify Connect with Alice voice control, media buttons, ALSA ducking, and adaptive LED equalizer for Yandex Station
 homepage: https://github.com/Horohi/soloist-station-lite
@@ -25,6 +25,7 @@ files:
   share/horohi.soloist/bin/curl: bin/curl
   share/horohi.soloist/lib64/: lib64/
   share/horohi.soloist/scripts/control.sh: scripts/control.sh
+  share/horohi.soloist/scripts/soloist-mixer.sh: scripts/soloist-mixer.sh
   share/horohi.soloist/scripts/request_state.sh: scripts/request_state.sh
   share/horohi.soloist/scripts/search_and_play.sh: scripts/search_and_play.sh
   share/horohi.soloist/scripts/spotify-search.awk: scripts/spotify-search.awk

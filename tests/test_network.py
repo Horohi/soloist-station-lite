@@ -205,21 +205,16 @@ fi
         assert 'SOLOIST_NETWORK_MODE="auto"' in (app / "spotify-network.conf").read_text()
         assert "37.221.93.141 api.spotify.com" in hosts.read_text()
 
-        # Verify default SNI candidates match all 30 geohide-toggle servers.
+        # Verify default SNI candidates match the 11 verified geohide-toggle/working servers.
         helper_src = HELPER.read_text()
         cand_line = next(l for l in helper_src.splitlines() if l.startswith("CANDIDATES="))
         candidates = cand_line.split(":-", 1)[1].rstrip('"}').split()
         expected = [
-            "5.175.161.40", "107.175.76.134", "192.255.159.240", "192.255.159.241",
-            "192.3.233.253", "193.233.112.67", "193.233.112.88", "5.175.161.3",
-            "37.221.93.141", "37.221.93.128", "45.13.237.213", "31.25.239.132",
-            "143.20.64.192", "193.233.112.68", "159.194.200.33", "37.230.192.51",
-            "217.144.190.216", "109.120.187.249", "179.236.130.10", "179.236.130.11",
-            "91.218.247.249", "164.5.224.81", "179.254.166.171", "143.20.64.55",
-            "31.58.216.201", "91.108.243.78", "178.18.158.197", "153.80.200.170",
-            "45.15.184.29", "31.31.207.68",
+            "87.121.47.34", "31.31.207.68", "217.144.190.216", "109.120.187.249",
+            "37.221.93.128", "2.27.169.10", "143.20.64.55", "31.58.216.201",
+            "191.217.212.117", "5.83.158.204", "31.25.239.132",
         ]
-        assert candidates == expected and len(set(candidates)) == 30, candidates
+        assert candidates == expected and len(set(candidates)) == 11, candidates
 
         test_search_failover(tmp, fake_curl, legacy)
         test_geo_block_and_web_api_proxy(tmp, legacy)

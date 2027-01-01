@@ -124,7 +124,14 @@ PLUM_ALSA_EOF
     *cucumber*|*amlogic,a5*|*amlogic,\ a5*)
         : "${APULSE_PLAYBACK_DEVICE:=plug:default}"
         : "${APULSE_EXTERNAL_VOLUME:=1}"
-        : "${APULSE_YIELD_PATH:=/tmp/soloist.yield.disabled}"
+        if [ -z "${APULSE_YIELD_PATH:-}" ]; then
+            if LC_ALL=C grep -Fqa "$(printf '\360\324Z\241')" "${SOLOIST_LIBASOUND_PATH:-/usr/lib/libasound.so.2.0.0}" 2>/dev/null ||
+               awk '$1 == 1024 && $4 == 496 {found=1; exit} END {exit !found}' "${SOLOIST_SHM_PATH:-/proc/sysvipc/shm}" 2>/dev/null; then
+                APULSE_YIELD_PATH=/tmp/soloist.yield
+            else
+                APULSE_YIELD_PATH=/tmp/soloist.yield.disabled
+            fi
+        fi
         : "${SOLOIST_DMIX_FIX:=1}"
         ;;
     *)
@@ -146,12 +153,7 @@ export MALLOC_TRIM_THRESHOLD_=131072
 export MALLOC_MMAP_THRESHOLD_=131072
 
 # Sync initial Soloist volume with current speaker/Alice ALSA Master level
-INIT_VOL=$(amixer get Master 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", $2); print $2; exit }' || true)
-if [ -z "$INIT_VOL" ]; then
-    INIT_VOL=$(amixer get 'Master Playback Volume' 2>/dev/null | awk -F'[][]' '/%/ { gsub(/%/, "", $2); print $2; exit }' || true)
-fi
-case "$INIT_VOL" in ''|*[!0-9]*) INIT_VOL=20 ;; esac
-[ "$INIT_VOL" -le 100 ] || INIT_VOL=100
+INIT_VOL=$(/bin/sh "$PKG_DIR/scripts/soloist-mixer.sh" initial 2>/dev/null || echo 20)
 
 export LD_LIBRARY_PATH="$PKG_DIR/lib64"
 DUCK_LIB=""

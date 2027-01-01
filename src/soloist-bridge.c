@@ -514,7 +514,7 @@ static void run_controller(const char *action, const char *arg) {
     for (unsigned long i = 0; i < arg_len; i++) command->arg[i] = arg[i];
     command->arg[arg_len] = 0;
     command->generation[0] = 0;
-    if (str_equal(action, "auto-next")) { // Observe intent before waiting in the queue.
+    if (str_equal(action, "auto-next") || str_equal(action, "auto-repeat")) { // Observe intent before waiting in the queue.
         const char *path = g_gen_path[0] ? g_gen_path : (is_yam_mode ? "./data/requests/generation" : "/data/opt/soloist/data/requests/generation");
         int fd = sys_open(path, 0, 0);
         long n = fd < 0 ? 0 : sys_read(fd, command->generation, sizeof(command->generation) - 1);
@@ -540,7 +540,7 @@ static void run_search_and_play(const char *query) { run_controller("search", qu
 #define LED_FX_SEARCH 4
 #define LED_FX_ERROR  5
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(SOLOIST_HOST_TEST)
 static void led_fx_trigger_impl(int fx_type);
 static void led_fx_clear_impl(void);
 static int led_fx_is_skip_recent_impl(int64_t now);
@@ -561,10 +561,14 @@ static inline int led_fx_active_type(void) { return LED_FX_NONE; }
 #endif
 
 static void handle_soloist_ws_json(const char *json) {
-    extract_track_info(json);
-
     char msg_type[32] = {0};
     json_find_str(json, "type", msg_type, sizeof(msg_type));
+
+    // queue_changed carries only previous/upcoming items: extracting uri/duration_ms from it
+    // would overwrite the currently playing track and cause Auto-Next to cut songs early (#48).
+    if (str_equal(msg_type, "queue_changed")) return;
+
+    extract_track_info(json);
 
     // Parse the device's activity BEFORE the volume branch. Spotify reports the account's
     // volume on every device: a phone or laptop changing its own slider emits
@@ -1104,14 +1108,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         // Media words belong to Spotify only while this speaker is the active
         // Spotify Connect device (or while remote-control mode sees active playback).
         if (can_control_spotify) {
-            if (can_pause_spotify &&
-                (str_contains(lower_buf, "пауз") ||
-                 str_contains(lower_buf, "стоп") ||
-                 str_contains(lower_buf, "хватит") ||
-                 str_contains(lower_buf, "замолчи") ||
-                 str_contains(lower_buf, "останови") ||
-                 str_contains(lower_buf, "выключи музыку") ||
-                 str_contains(lower_buf, "отключи музыку"))) {
+            if (can_pause_spotify && is_pause_command(lower_buf)) {
                 log_msg("[bridge] Action: PAUSE\n");
                 trigger_alice_suppression(quasar_fd, 3000);
                 spotify_is_active = 0;
@@ -1121,10 +1118,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
             }
 
             // Check NEXT TRACK keywords (Instant Action)
-            if (str_contains(lower_buf, "дальше") ||
-                str_contains(lower_buf, "следующ") ||
-                str_contains(lower_buf, "переключи") ||
-                str_contains(lower_buf, "пропусти")) {
+            if (is_next_track_command(lower_buf)) {
                 log_msg("[bridge] Action: NEXT TRACK\n");
                 trigger_alice_suppression(quasar_fd, 3000);
                 if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
@@ -1134,9 +1128,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
             }
 
             // Check PREVIOUS TRACK keywords (Instant Action)
-            if (str_contains(lower_buf, "назад") ||
-                str_contains(lower_buf, "предыдущ") ||
-                str_contains(lower_buf, "прошл")) {
+            if (is_prev_track_command(lower_buf)) {
                 log_msg("[bridge] Action: PREVIOUS TRACK\n");
                 trigger_alice_suppression(quasar_fd, 3000);
                 if (voice_mode != VOICE_MODE_REMOTE) spotify_is_active = 1;
@@ -1177,12 +1169,7 @@ static void handle_voice_recognition(int quasar_fd, const char *text, unsigned l
         }
 
         // Resume checks (Fast Action)
-        if (str_has_word_prefix(lower_buf, "продолж") ||
-            str_has_word(lower_buf, "играй") ||
-            str_has_word_prefix(lower_buf, "возобнов") ||
-            str_has_word(lower_buf, "заиграй") ||
-            str_contains(lower_buf, "вруби музыку") ||
-            (str_contains(lower_buf, "включи") && str_contains(lower_buf, "музык"))) {
+        if (is_resume_command(lower_buf)) {
             log_msg("[bridge] Action: RESUME\n");
             trigger_alice_suppression(quasar_fd, 2500);
             yandex_music_active = 0;

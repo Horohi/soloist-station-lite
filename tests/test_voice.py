@@ -746,6 +746,64 @@ int main(void) {
     check(vol_led_yield_calls == 2 && command_calls == 0 && suppressed_calls == 0,
           "KEY_VOLUMEDOWN yields LEDs even in Yandex mode");
 
+    // Issue #48: queue_changed carries only previous/upcoming tracks and must not clobber current track or duration
+    reset_media();
+    current_track_uri[0] = 0; track_duration_ms = 0;
+    handle_soloist_ws_json("{\"type\":\"playback_state\",\"status\":\"playing\",\"is_active\":true,\"item\":{\"uri\":\"spotify:track:LONG\",\"duration_ms\":254000,\"name\":\"Long Song\"}}");
+    handle_soloist_ws_json("{\"type\":\"queue_changed\",\"upcoming\":[{\"uri\":\"spotify:track:SHORT\",\"duration_ms\":106000,\"name\":\"Short Next\"}]}");
+    check(!strcmp(current_track_uri, "spotify:track:LONG") && track_duration_ms == 254000 &&
+          !strcmp(current_track_name, "Long Song"),
+          "queue_changed does not overwrite current_track_uri, duration_ms, or name");
+
+    // Issue #53: conversational questions containing "дальше", "продолжать", "следующ", "прошл", "назад", "хватит", "останови" stay with Alice
+    const char *alice_questions_under_music[] = {
+        "как мне с ним дальше продолжать общаться",
+        "что делать дальше",
+        "что будет в следующей серии",
+        "какая погода была в прошлом году",
+        "два часа назад что было",
+        "хватит ли мне тысячи рублей",
+        "останови таймер",
+        "как продолжать учить английский",
+    };
+    for (unsigned i = 0; i < sizeof(alice_questions_under_music) / sizeof(alice_questions_under_music[0]); i++) {
+        reset_media();
+        handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}");
+        clear_calls();
+        voice(alice_questions_under_music[i]);
+        check(passed_to_alice(), alice_questions_under_music[i]);
+    }
+
+    // Issue #53: explicit short or media-noun playback commands still work
+    const char *valid_next[] = {"дальше", "дальше пожалуйста", "следующий", "следующий трек", "включи следующий трек", "поставь следующую песню", "переключи трек", "пропусти песню"};
+    for (unsigned i = 0; i < sizeof(valid_next) / sizeof(valid_next[0]); i++) {
+        reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
+        voice(valid_next[i]);
+        check(command_calls == 1 && !strcmp(command, "next") && suppressed_calls == 1, valid_next[i]);
+    }
+    const char *valid_prev[] = {"назад", "назад пожалуйста", "предыдущий трек", "прошлый трек", "верни прошлую песню", "включи предыдущий"};
+    for (unsigned i = 0; i < sizeof(valid_prev) / sizeof(valid_prev[0]); i++) {
+        reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
+        voice(valid_prev[i]);
+        check(command_calls == 1 && !strcmp(command, "prev") && suppressed_calls == 1, valid_prev[i]);
+    }
+    const char *valid_pause[] = {"стоп", "пауза", "поставь на паузу", "хватит", "останови музыку", "выключи музыку", "стоп пожалуйста"};
+    for (unsigned i = 0; i < sizeof(valid_pause) / sizeof(valid_pause[0]); i++) {
+        reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
+        voice(valid_pause[i]);
+        check(paused_once(), valid_pause[i]);
+    }
+    reset_media(); voice("продолжи музыку");
+    check(resume_calls == 1 && search_calls == 0 && command_calls == 0 && suppressed_calls == 1, "продолжи музыку");
+
+    // Song/artist titles containing control words still search Spotify
+    reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
+    voice("включи песню Назад в СССР");
+    check(search_calls == 1 && command_calls == 0, "включи песню Назад в СССР stays catalog search");
+    reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
+    voice("поставь группу Стоп");
+    check(search_calls == 1 && command_calls == 0, "поставь группу Стоп stays catalog search");
+
     return failures ? 1 : 0;
 }
 '''
