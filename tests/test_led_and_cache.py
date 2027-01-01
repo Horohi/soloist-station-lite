@@ -596,7 +596,7 @@ with tempfile.TemporaryDirectory() as td:
     mode_fns = slice_between(
         source,
         "static int parse_voice_mode_value(const char *val) {",
-        "static void handle_quasar_io_stream(",
+        "static int parse_hardware_buttons_value(",
     )
     join_fn = slice_between(
         source,
@@ -857,6 +857,53 @@ int main(void) {{
     subprocess.check_call(["cc", "-O2", "-Wall", "-Wextra", str(shm_c), "-o", str(shm_bin)])
     rc = subprocess.run([str(shm_bin)]).returncode
     check(rc == 0, f"read_shm_size_bytes /proc/sysvipc/shm parsing checks passed (rc={rc})")
+
+# 10. HARDWARE_BUTTONS config parser (Issue #58)
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    hw_fn = slice_between(source, "static int parse_hardware_buttons_value(", "static void read_hardware_buttons_config(")
+    hw_c = td_p / "hw_buttons_test.c"
+    hw_bin = td_p / "hw_buttons_test"
+    hw_c.write_text(f'''
+#include <string.h>
+
+static int g_hardware_buttons_enabled = 1;
+static int str_equal(const char *a, const char *b) {{ return strcmp(a, b) == 0; }}
+static int mem_equal(const void *a, const void *b, unsigned long n) {{ return memcmp(a, b, n) == 0; }}
+
+{hw_fn}
+
+int main(void) {{
+    if (parse_hardware_buttons_value("off") != 0) return 1;
+    if (parse_hardware_buttons_value("\\"OFF\\" # comment") != 0) return 2;
+    if (parse_hardware_buttons_value("'0'") != 0) return 3;
+    if (parse_hardware_buttons_value("false") != 0) return 4;
+    if (parse_hardware_buttons_value("No") != 0) return 5;
+    if (parse_hardware_buttons_value("on") != 1) return 6;
+    if (parse_hardware_buttons_value("1") != 1) return 7;
+    if (parse_hardware_buttons_value("TRUE") != 1) return 8;
+    if (parse_hardware_buttons_value("yes") != 1) return 9;
+    if (parse_hardware_buttons_value("maybe") != -1) return 10;
+
+    g_hardware_buttons_enabled = 1;
+    parse_hardware_buttons_conf_buf("# HARDWARE_BUTTONS=\\"off\\"\\nVOICE_MODE=\\"spotify\\"\\n");
+    if (g_hardware_buttons_enabled != 1) return 11;
+
+    parse_hardware_buttons_conf_buf("VOICE_MODE=\\"spotify\\"\\nHARDWARE_BUTTONS=\\"off\\" # yajarvis\\n");
+    if (g_hardware_buttons_enabled != 0) return 12;
+
+    parse_hardware_buttons_conf_buf("HARDWARE_BUTTONS=off\\nHARDWARE_BUTTONS=invalid\\n");
+    if (g_hardware_buttons_enabled != 0) return 13;
+
+    parse_hardware_buttons_conf_buf("HARDWARE_BUTTONS=off\\nHARDWARE_BUTTONS=on\\n");
+    if (g_hardware_buttons_enabled != 1) return 14;
+
+    return 0;
+}}
+''', encoding="utf-8")
+    subprocess.check_call(["cc", "-O2", "-Wall", "-Wextra", str(hw_c), "-o", str(hw_bin)])
+    rc = subprocess.run([str(hw_bin)]).returncode
+    check(rc == 0, f"HARDWARE_BUTTONS config parser checks passed (rc={rc})")
 
 if failures == 0:
     print("ALL LED & CACHE TESTS PASSED!", flush=True)

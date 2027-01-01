@@ -242,6 +242,7 @@ static void reset_media(void) {
     spotify_is_active = spotify_device_is_active = yandex_music_active = playback_status = 0;
     yandex_music_handoff_ms = 0;
     voice_mode = VOICE_MODE_SPOTIFY;
+    g_hardware_buttons_enabled = 1;
     touch_down_start = touch_is_down = 0; last_touch_release_time = 0;
     censor_on_calls = censor_off_calls = 0;
     clear_calls();
@@ -803,6 +804,24 @@ int main(void) {
     reset_media(); handle_soloist_ws_json("{\"status\":\"playing\",\"is_active\":true}"); clear_calls();
     voice("поставь группу Стоп");
     check(search_calls == 1 && command_calls == 0, "поставь группу Стоп stays catalog search");
+
+    // Issue #58: HARDWARE_BUTTONS=off disables media/touch button interception while keeping volume LED yield
+    reset_media();
+    g_hardware_buttons_enabled = 0;
+    spotify_device_is_active = 1;
+    spotify_is_active = 1;
+    playback_status = 1;
+    clear_calls();
+    input(164, 1); input(164, 0);
+    input(0x246, 1); input(0x246, 0);
+    input(0x246, 1); input(0x246, 0);
+    input(163, 1);
+    input(165, 1);
+    check(passed_to_alice() && command_calls == 0 && suppressed_calls == 0 && touch_down_start == 0,
+          "HARDWARE_BUTTONS=off ignores media and touch buttons even during active local playback");
+    input(115, 1); input(114, 1);
+    check(vol_led_yield_calls == 2 && command_calls == 0 && suppressed_calls == 0,
+          "HARDWARE_BUTTONS=off still yields LED ring on volume keys");
 
     return failures ? 1 : 0;
 }

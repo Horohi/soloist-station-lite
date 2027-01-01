@@ -314,6 +314,7 @@ static int64_t yandex_music_handoff_ms = 0; // timestamp of explicit handoff to 
 #define VOICE_MODE_REMOTE  2
 #define VOICE_MODE_QUERY   3
 static int voice_mode = VOICE_MODE_SPOTIFY;
+static int g_hardware_buttons_enabled = 1;
 static int repeat_mode = 0; // 0=off, 1=context, 2=track
 static char current_track_uri[128] = {0};
 static char current_track_name[128] = {0};
@@ -1494,6 +1495,67 @@ static void check_mode_request(void) {
     }
 }
 
+static int parse_hardware_buttons_value(const char *val) {
+    if (!val) return -1;
+    while (*val == ' ' || *val == '\t' || *val == '"' || *val == '\'') val++;
+    char buf[16];
+    unsigned long n = 0;
+    while (val[n] && n + 1 < sizeof(buf)) {
+        char c = val[n];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '"' || c == '\'' || c == '#') {
+            break;
+        }
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        buf[n++] = c;
+    }
+    buf[n] = 0;
+    if (str_equal(buf, "off") || str_equal(buf, "0") ||
+        str_equal(buf, "false") || str_equal(buf, "no")) {
+        return 0;
+    }
+    if (str_equal(buf, "on") || str_equal(buf, "1") ||
+        str_equal(buf, "true") || str_equal(buf, "yes")) {
+        return 1;
+    }
+    return -1;
+}
+
+static void parse_hardware_buttons_conf_buf(const char *buf) {
+    unsigned long i = 0;
+    while (buf[i]) {
+        while (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n') i++;
+        if (!buf[i]) break;
+        if (buf[i] == '#') {
+            while (buf[i] && buf[i] != '\n') i++;
+            continue;
+        }
+        if (mem_equal(buf + i, "HARDWARE_BUTTONS=", 17)) {
+            int parsed = parse_hardware_buttons_value(buf + i + 17);
+            if (parsed >= 0) g_hardware_buttons_enabled = parsed;
+        }
+        while (buf[i] && buf[i] != '\n') i++;
+    }
+}
+
+static void read_hardware_buttons_config(void) {
+    g_hardware_buttons_enabled = 1;
+    const char *conf_path = get_conf_path();
+    int fd = sys_open(conf_path, 0, 0);
+    if (fd >= 0) {
+        char buf[2048];
+        long n = sys_read(fd, buf, sizeof(buf) - 1);
+        sys_close(fd);
+        if (n > 0) {
+            buf[n] = 0;
+            parse_hardware_buttons_conf_buf(buf);
+        }
+    }
+    if (!g_hardware_buttons_enabled) {
+        log_msg("[bridge] Hardware buttons disabled via HARDWARE_BUTTONS=off\n");
+    }
+}
+
 static void handle_quasar_io_stream(int *fd_ptr, int revents, int64_t now, int quasar_fd) {
     if (!fd_ptr || *fd_ptr < 0) return;
     if (revents & 0x0001) {
@@ -1756,6 +1818,7 @@ void _start(void) {
 
     read_led_config();
     read_voice_mode_config();
+    read_hardware_buttons_config();
     led_probe();
     g_mini1_shared_dmix = g_led_hw.is_mini1;
     duck_shm_init();
@@ -2066,7 +2129,7 @@ void _start(void) {
                                         uint64_t m_id = 0;
                                         if (find_field(method_body, method_len, 1, 0, 0, 0, &m_id)) {
                                             log_msg("[bridge] Gesture PlaybackControlCapability received\n");
-                                            if (!yandex_music_active) {
+                                            if (!yandex_music_active && g_hardware_buttons_enabled) {
                                                 if (m_id == 0) { // PLAY
                                                     handle_voice_recognition(quasar_fd, "играй", 10);
                                                 } else if (m_id == 1) { // PAUSE
@@ -2190,6 +2253,9 @@ void _start(void) {
                                     if (ev.value == 0 || ev.value == 1 || ev.value == 2) {
                                         led_yield_for_volume(now_ms());
                                     }
+                                    continue;
+                                }
+                                if (!g_hardware_buttons_enabled) {
                                     continue;
                                 }
                                 if (voice_mode == VOICE_MODE_YANDEX && !spotify_device_is_active) {
