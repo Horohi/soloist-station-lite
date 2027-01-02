@@ -5,7 +5,7 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 TEST=$(mktemp -d)
 trap 'rm -rf "$TEST"' EXIT HUP INT TERM
 mkdir -p "$TEST/app/bin" "$TEST/app/scripts" "$TEST/app/data" "$TEST/tmp"
-cp "$ROOT"/scripts/*.sh "$ROOT/scripts/spotify-search.awk" "$TEST/app/scripts/"
+cp "$ROOT"/scripts/*.sh "$ROOT"/scripts/spotify-*.awk "$TEST/app/scripts/"
 # Keep the unmodified upstream RED run isolated too.
 sed -e "s|/tmp/|$TEST/tmp/|g" -e "s|/data/opt/soloist|$TEST/app|g" "$ROOT/scripts/search_and_play.sh" > "$TEST/app/scripts/search_and_play.sh"
 export TEST
@@ -40,12 +40,12 @@ EOF
 cat > "$TEST/app/bin/curl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$TEST/calls"
-out= headers= url= query=
+out= headers= url= query= groups= offset=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o|--output) out=$2; shift;;
         -D|--dump-header) headers=$2; shift;;
-        --data-urlencode) case "$2" in q=*) query=${2#q=};; esac; shift;;
+        --data-urlencode) case "$2" in q=*) query=${2#q=};; include_groups=*) groups=${2#include_groups=};; offset=*) offset=${2#offset=};; esac; shift;;
         http*) url=$1;;
     esac
     shift
@@ -58,6 +58,8 @@ delay() {
     while [ ! -f "$TEST/release" ] && [ -d "$TEST" ] && [ "$tries" -lt 200 ]; do sleep 0.05; tries=$((tries+1)); done
 }
 case "$url" in
+    */v1/artists/*/albums)
+        body=$(cat "$TEST/releases-$groups-$offset.json") || exit 1;;
     *api/token*)
         [ ! -f "$TEST/auth-delay" ] || delay
         body='{"access_token":"fake-token","expires_in":3600}'
@@ -104,6 +106,44 @@ control() {
     tries=0
     while ! grep -q " $expected" "$TEST/controls" 2>/dev/null && [ "$tries" -lt 100 ]; do sleep 0.05; tries=$((tries+1)); done
 }
+# The album endpoint lists releases by artist ID. Test out-of-order dates across
+# pages and make sure a newer single, unrelated album, or restricted album cannot win.
+artist='{"id":"AAAAAAAAAAAAAAAAAAAAAA","name":"Севера","uri":"spotify:artist:AAAAAAAAAAAAAAAAAAAAAA"}'
+release_item() {
+    printf '{"release_date":"%s","album_type":"%s","uri":"spotify:album:%s","artists":[{"id":"%s"}],"restrictions":%s}' \
+        "$1" "$2" "$3" "${4:-AAAAAAAAAAAAAAAAAAAAAA}" "${5:-null}"
+}
+old=$(release_item 2024-04-05 album CCCCCCCCCCCCCCCCCCCCCC)
+latest=$(release_item 2026-12-25 album DDDDDDDDDDDDDDDDDDDDDD)
+single=$(release_item 2027-01-02 single EEEEEEEEEEEEEEEEEEEEEE)
+unrelated=$(release_item 2027-01-01 album FFFFFFFFFFFFFFFFFFFFFF BBBBBBBBBBBBBBBBBBBBBB)
+restricted=$(release_item 2027-01-01 album GGGGGGGGGGGGGGGGGGGGGG AAAAAAAAAAAAAAAAAAAAAA '{"reason":"market"}')
+printf '{"items":[%s],"next":"https://api.spotify.com/v1/artists/AAAAAAAAAAAAAAAAAAAAAA/albums?offset=10"}\n' "$old" > "$TEST/releases-album-0.json"
+printf '{"items":[%s,%s,%s,%s],"next":null}\n' "$single" "$latest" "$unrelated" "$restricted" > "$TEST/releases-album-10.json"
+printf '{"items":[%s],"next":null}\n' "$single" > "$TEST/releases-single-0.json"
+
+for release_case in latest year single; do
+    reset
+    echo catalog > "$TEST/mode"
+    printf '{"artists":{"items":[%s]}}\n' "$artist" > "$TEST/catalog.json"
+    case "$release_case" in
+        latest) phrase='включи новый альбом северы'; expected=DDDDDDDDDDDDDDDDDDDDDD ;;
+        year) phrase='включи альбом северы за 2024 год'; expected=CCCCCCCCCCCCCCCCCCCCCC ;;
+        single) phrase='включи последний сингл северы'; expected=EEEEEEEEEEEEEEEEEEEEEE ;;
+    esac
+    label="$release_case dispatches the matching album URI"
+    check sh -c 'sh "$1" "$2" && grep -q " play spotify:album:$3$" "$TEST/controls"' -- "$SEARCH" "$phrase" "$expected"
+done
+
+reset
+echo catalog > "$TEST/mode"
+printf '{"artists":{"items":[%s,{"name":"Севера","uri":"spotify:artist:BBBBBBBBBBBBBBBBBBBBBB"}]}}\n' "$artist" > "$TEST/catalog.json"
+if sh "$SEARCH" 'включи новый альбом северы'; then
+    label='ambiguous artist must fail'; check false
+fi
+label='an ambiguous artist does not trigger playback or a discography request'
+check sh -c '[ ! -s "$TEST/controls" ] && ! grep -q /albums "$TEST/calls"'
+
 reset
 echo denied > "$TEST/mode"
 sh "$SEARCH" 'включи песню Test' || true

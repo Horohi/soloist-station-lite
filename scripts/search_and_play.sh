@@ -226,6 +226,11 @@ case "$TERM" in
 esac
 fi
 
+if [ "$QUEUE" = 0 ] && [ "$RADIO" = 0 ] && [ -f "$BASE_DIR/scripts/spotify-release.sh" ]; then
+    . "$BASE_DIR/scripts/spotify-release.sh"
+    release_parse "$TERM"
+fi
+
 # Detect search type hint from the FIRST word only ("песню Группа крови" is a track, not an artist)
 TYPE="track"
 EXPLICIT_TYPE=0
@@ -267,6 +272,11 @@ if [ "$TYPE" = track ] && { [ "$EXPLICIT_TYPE" = 1 ] || [ "$RADIO" = 1 ]; }; the
             TERM=${TERM%% группы *}
             ;;
     esac
+fi
+
+if [ -n "${RELEASE_GROUP:-}" ]; then
+    TYPE=album
+    EXPLICIT_TYPE=1
 fi
 
 echo "[search] Cleaned search term: '$TERM' (preferred type: $TYPE)" >> "$LOG"
@@ -513,6 +523,14 @@ search_catalog() {
             awk -v queue_artist="$queue_artist" -v type="$TYPE" -v contexts="$contexts" -v censor="$CENSORSHIP" \
             -v allow_generic="$ALLOW_GENERIC" -f "$BASE_DIR/scripts/spotify-search.awk"
 }
+
+if [ -n "${RELEASE_GROUP:-}" ]; then
+    URI=$(release_resolve) || personal_error 'No verified release for this artist'
+    flock -u 9
+    request_current || exit 0
+    dispatch_play_fx "$URI"
+    exit $?
+fi
 
 CONTEXTS=0
 TYPES=$TYPE
